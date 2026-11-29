@@ -27,7 +27,7 @@ BUFFER_WEBHOOK_URL = os.environ.get("BUFFER_WEBHOOK_URL", "").strip()
 USED_VIDEOS_FILE = "used_videos.txt"
 VOICE_NAME = "en-US-BrianNeural"
 DRIVE_DIR = "drive_footage"
-VIDEO_EXTS = (".mp4", ".mov", ".mkv", ".webm", ".m4v")
+VIDEO_EXTS = ("*.mp4", "*.mov", "*.mkv", "*.webm", "*.m4v")
 
 
 def load_used_items() -> set:
@@ -159,7 +159,7 @@ def analyze_video_with_gemini(video_path: str, duration_sec: int, sponsor_notes:
     if sponsor_notes:
         monetization_instructions = (
             f"SPONSORED CAMPAIGN MODE: Follow these exact sponsor rules/codes: {sponsor_notes}. "
-            "Include '#ad' in overlay_tag and caption, and naturally deliver the sponsor offer in the voiceover."
+            "Include '#ad' in overlay_tag, title, and caption, and naturally deliver the sponsor offer in the voiceover."
         )
     else:
         monetization_instructions = (
@@ -186,6 +186,7 @@ Return ONLY valid JSON with these exact keys:
   "start_sec": <integer start timestamp in seconds between 0 and {max_start}>,
   "duration_sec": <integer between {min_sec} and {clip_len}>,
   "overlay_tag": "<short top-left disclosure badge under 28 chars, e.g. @capitaldecoded13 or #ad | Code XYZ>",
+  "title": "<punchy YouTube Shorts title under 75 chars with #Shorts>",
   "voiceover_script": "<punchy 55-75 word US English narration with a strong 3-second hook summarizing the sharpest financial insight>",
   "caption": "<viral caption for Shorts/TikTok/Reels with a thought-provoking CTA question and 5-7 targeted niche hashtags>"
 }}
@@ -276,8 +277,7 @@ def render_vertical_clip(
 def host_temp_public_video(video_path: str) -> str:
     """
     Uploads rendered MP4 to a rolling 'buffer-staging' GitHub Release asset.
-    - Gives Buffer an official, ultra-fast, direct MP4 CDN URL that never gets blocked.
-    - Deletes old staging assets automatically so Git storage stays zero.
+    Gives Buffer an official, ultra-fast, direct MP4 CDN URL and auto-cleans previous assets.
     """
     if not GITHUB_TOKEN or not GITHUB_REPOSITORY:
         raise RuntimeError("GITHUB_TOKEN or GITHUB_REPOSITORY missing from GitHub Actions environment.")
@@ -289,7 +289,6 @@ def host_temp_public_video(video_path: str) -> str:
     }
     tag_name = "buffer-staging"
 
-    # 1. Get or create the rolling staging release
     rel_resp = requests.get(f"{api_base}/releases/tags/{tag_name}", headers=headers, timeout=30)
     if rel_resp.status_code == 200:
         release = rel_resp.json()
@@ -309,13 +308,11 @@ def host_temp_public_video(video_path: str) -> str:
         create_resp.raise_for_status()
         release = create_resp.json()
 
-    # 2. Clean up older assets (> 1 hour old) so storage stays near zero
     for asset in release.get("assets", []):
         asset_id = asset.get("id")
         if asset_id:
             requests.delete(f"{api_base}/releases/assets/{asset_id}", headers=headers, timeout=20)
 
-    # 3. Upload the fresh MP4 asset
     asset_name = f"clip_{int(time.time())}.mp4"
     upload_url = f"https://uploads.github.com/repos/{GITHUB_REPOSITORY}/releases/{release['id']}/assets?name={asset_name}"
     with open(video_path, "rb") as f:
@@ -337,13 +334,45 @@ def host_temp_public_video(video_path: str) -> str:
     return download_url
 
 
-def publish_to_buffer(public_video_url: str, caption: str, niche: str) -> str:
+def get_buffer_channel_services(headers: dict) -> dict:
+    """Fetches channel_id -> service ('youtube', 'tiktok', 'instagram', etc.) from Buffer."""
+    query = """
+    query GetChannelServices {
+      account {
+        organizations {
+          channels {
+            id
+            service
+          }
+        }
+      }
+    }
+    """
+    try:
+        resp = requests.post(
+            "https://api.buffer.com",
+            headers=headers,
+            json={"query": query},
+            timeout=20,
+        )
+        orgs = resp.json().get("data", {}).get("account", {}).get("organizations", [])
+        mapping = {}
+        for org in orgs:
+            for ch in org.get("channels", []):
+                mapping[ch["id"]] = str(ch.get("service", "")).lower()
+        return mapping
+    except Exception:
+        return {}
+
+
+def publish_to_buffer(public_video_url: str, title: str, caption: str, niche: str) -> str:
     # Option A: Buffer Webhook Bridge (Make.com / Zapier)
     if BUFFER_WEBHOOK_URL:
         resp = requests.post(
             BUFFER_WEBHOOK_URL,
             json={
                 "video_url": public_video_url,
+                "title": title,
                 "caption": caption,
                 "niche": niche,
             },
@@ -356,6 +385,12 @@ def publish_to_buffer(public_video_url: str, caption: str, niche: str) -> str:
     # Option B: Official Buffer GraphQL API (https://api.buffer.com)
     if BUFFER_API_KEY and BUFFER_CHANNEL_IDS:
         channel_ids = [c.strip() for c in BUFFER_CHANNEL_IDS.split(",") if c.strip()]
+        headers = {
+            "Authorization": f"Bearer {BUFFER_API_KEY}",
+            "Content-Type": "application/json",
+        }
+        channel_services = get_buffer_channel_services(headers)
+
         mutation = """
         mutation CreateVideoPost($input: CreatePostInput!) {
           createPost(input: $input) {
@@ -371,36 +406,66 @@ def publish_to_buffer(public_video_url: str, caption: str, niche: str) -> str:
         }
         """
         results = []
+        clean_title = (title or caption.split("\n")[0])[:95].strip() or "Finance & Trading Insights #Shorts"
+
         for ch_id in channel_ids:
-            variables = {
-                "input": {
-                    "text": caption,
-                    "channelId": ch_id,
-                    "schedulingType": "automatic",
-                    "mode": "addToQueue",
-                    "assets": [
-                        {
-                            "video": {
-                                "url": public_video_url,
-                                "metadata": {"thumbnailOffset": 2000},
-                            }
+            service = channel_services.get(ch_id, "")
+            post_input = {
+                "text": caption,
+                "channelId": ch_id,
+                "schedulingType": "automatic",
+                "mode": "addToQueue",
+                "assets": [
+                    {
+                        "video": {
+                            "url": public_video_url,
+                            "metadata": {"thumbnailOffset": 2000},
                         }
-                    ],
-                }
+                    }
+                ],
             }
+
+            # YouTube requires title & categoryId ("27" = Education)
+            if service == "youtube":
+                post_input["metadata"] = {
+                    "youtube": {
+                        "title": clean_title,
+                        "categoryId": "27",
+                    }
+                }
+
             resp = requests.post(
                 "https://api.buffer.com",
-                headers={
-                    "Authorization": f"Bearer {BUFFER_API_KEY}",
-                    "Content-Type": "application/json",
-                },
-                json={"query": mutation, "variables": variables},
+                headers=headers,
+                json={"query": mutation, "variables": {"input": post_input}},
                 timeout=30,
             )
             data = resp.json()
             create_res = data.get("data", {}).get("createPost", {})
+
+            # Fallback if channel service lookup missed YouTube
+            if (
+                "post" not in create_res
+                and "YouTube posts require a title" in str(create_res)
+                and "metadata" not in post_input
+            ):
+                post_input["metadata"] = {
+                    "youtube": {
+                        "title": clean_title,
+                        "categoryId": "27",
+                    }
+                }
+                resp = requests.post(
+                    "https://api.buffer.com",
+                    headers=headers,
+                    json={"query": mutation, "variables": {"input": post_input}},
+                    timeout=30,
+                )
+                data = resp.json()
+                create_res = data.get("data", {}).get("createPost", {})
+
             if "post" in create_res:
-                results.append(f"{ch_id}: Queued (Post ID {create_res['post']['id']})")
+                results.append(f"{ch_id} ({service or 'channel'}): Queued (Post ID {create_res['post']['id']})")
             else:
                 raise RuntimeError(f"Buffer GraphQL error on {ch_id}: {data}")
         return " | ".join(results)
@@ -418,6 +483,7 @@ def main() -> None:
 
     plan = analyze_video_with_gemini(source_path, total_duration, CAMPAIGN_NOTES)
     niche = plan.get("detected_niche", "Finance & Wealth")
+    title = plan.get("title", "Finance & Trading Breakdown #Shorts")
     print(f"Detected Niche: {niche} | Clip: {plan['start_sec']}s for {plan['duration_sec']}s")
 
     vo_file = "voiceover.mp3"
@@ -433,7 +499,7 @@ def main() -> None:
     )
 
     public_clip_url = host_temp_public_video(final_file)
-    buffer_status = publish_to_buffer(public_clip_url, plan["caption"], niche)
+    buffer_status = publish_to_buffer(public_clip_url, title, plan["caption"], niche)
 
     save_used_item(tracking_key)
 
@@ -441,6 +507,7 @@ def main() -> None:
         f"\n=== RUN COMPLETE ===\n"
         f"Detected Niche: {niche}\n"
         f"Drive Item: {tracking_key}\n"
+        f"Title: {title}\n"
         f"Temp Video URL: {public_clip_url}\n"
         f"Buffer Status: {buffer_status}\n"
         f"Caption: {plan['caption']}\n"
