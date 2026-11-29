@@ -51,7 +51,6 @@ def download_from_google_drive(drive_url: str, used_items: set) -> tuple[str, st
     drive_id = extract_drive_id(drive_url)
 
     if "/folders/" in drive_url:
-        # List folder contents without downloading all files at once
         list_cmd = ["gdown", drive_url, "--json", "--quiet"]
         res = subprocess.run(list_cmd, capture_output=True, text=True)
         entries = []
@@ -79,7 +78,6 @@ def download_from_google_drive(drive_url: str, used_items: set) -> tuple[str, st
                 f"All video files listed in this Google Drive folder have already been processed in {USED_VIDEOS_FILE}."
             )
 
-        # Fallback if --json listing wasn't supported for this folder structure
         try:
             gdown.download_folder(
                 url=drive_url,
@@ -188,7 +186,7 @@ Return ONLY valid JSON with these exact keys:
   "caption": "<viral caption for Shorts/TikTok/Reels with a thought-provoking CTA question and 5-7 targeted niche hashtags>"
 }}
 """
-    candidate_models = ["gemini-3.8-flash", "gemini-3.8-flash-lite", "gemini-3.5-flash"]
+    candidate_models = ["gemini-3.5-flash", "gemini-3.8-flash"]
     response = None
     last_err = None
 
@@ -204,8 +202,8 @@ Return ONLY valid JSON with these exact keys:
             break
         except Exception as e:
             last_err = e
-            print(f"Model {model_name} busy/unavailable ({e}). Waiting 8s before retry/fallback...")
-            time.sleep(8)
+            print(f"Model {model_name} busy/unavailable ({e}). Waiting 6s before retry...")
+            time.sleep(6)
 
     if response is None:
         raise RuntimeError(f"All Gemini attempts failed after retries: {last_err}")
@@ -263,6 +261,8 @@ def render_vertical_clip(
         "aac",
         "-b:a",
         "128k",
+        "-movflags",
+        "+faststart",
         "-shortest",
         final_mp4,
     ]
@@ -270,20 +270,51 @@ def render_vertical_clip(
 
 
 def host_temp_public_video(video_path: str) -> str:
-    """Uploads rendered MP4 to an ephemeral public HTTPS URL so Buffer can ingest it with zero PC/Git storage."""
-    with open(video_path, "rb") as f:
-        res = requests.post("https://tmpfiles.org/api/v1/upload", files={"file": f}, timeout=90)
-    if res.ok:
-        url = res.json().get("data", {}).get("url", "")
-        if url:
-            return url.replace("https://tmpfiles.org/", "https://tmpfiles.org/dl/")
+    """Uploads rendered MP4 to a direct-stream CDN URL so Buffer's ingestion server can read the raw MP4."""
+    # 1. Primary: Litterbox (Catbox temporary 24h direct MP4 CDN)
+    try:
+        with open(video_path, "rb") as f:
+            res = requests.post(
+                "https://litterbox.catbox.moe/resources/internals/api.php",
+                data={"reqtype": "fileupload", "time": "24h"},
+                files={"fileToUpload": ("clip.mp4", f, "video/mp4")},
+                timeout=90,
+            )
+        url = res.text.strip()
+        if res.ok and url.startswith("https://") and url.endswith(".mp4"):
+            print(f"Hosted direct MP4 via Litterbox: {url}")
+            return url
+    except Exception as e:
+        print(f"Litterbox upload note: {e}")
 
-    with open(video_path, "rb") as f:
-        res2 = requests.post("https://0x0.st", files={"file": f}, timeout=90)
-    if res2.ok and res2.text.strip().startswith("http"):
-        return res2.text.strip()
+    # 2. Fallback: file.io direct ephemeral download URL
+    try:
+        with open(video_path, "rb") as f:
+            res2 = requests.post(
+                "https://file.io/?expires=1d",
+                files={"file": ("clip.mp4", f, "video/mp4")},
+                timeout=90,
+            )
+        if res2.ok:
+            link = res2.json().get("link", "")
+            if link.startswith("https://"):
+                print(f"Hosted direct MP4 via file.io: {link}")
+                return link
+    except Exception as e:
+        print(f"file.io upload note: {e}")
 
-    raise RuntimeError("Failed to upload rendered clip to temporary public host for Buffer ingestion.")
+    # 3. Fallback: 0x0.st with explicit User-Agent
+    with open(video_path, "rb") as f:
+        res3 = requests.post(
+            "https://0x0.st",
+            headers={"User-Agent": "CapitalDecodedClipper/1.0"},
+            files={"file": ("clip.mp4", f, "video/mp4")},
+            timeout=90,
+        )
+    if res3.ok and res3.text.strip().startswith("http"):
+        return res3.text.strip()
+
+    raise RuntimeError("Failed to upload rendered clip to a direct MP4 host for Buffer.")
 
 
 def publish_to_buffer(public_video_url: str, caption: str, niche: str) -> str:
