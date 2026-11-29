@@ -17,13 +17,13 @@ GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
 
 # Buffer Credentials (Use either BUFFER_API_KEY + BUFFER_CHANNEL_IDS, or BUFFER_WEBHOOK_URL)
 BUFFER_API_KEY = os.environ.get("BUFFER_API_KEY", "").strip()
-BUFFER_CHANNEL_IDS = os.environ.get("BUFFER_CHANNEL_IDS", "").strip()  # Comma-separated Buffer Channel IDs
+BUFFER_CHANNEL_IDS = os.environ.get("BUFFER_CHANNEL_IDS", "").strip()
 BUFFER_WEBHOOK_URL = os.environ.get("BUFFER_WEBHOOK_URL", "").strip()
 
 USED_VIDEOS_FILE = "used_videos.txt"
 VOICE_NAME = "en-US-BrianNeural"
 DRIVE_DIR = "drive_footage"
-VIDEO_EXTS = ("*.mp4", "*.mov", "*.mkv", "*.webm", "*.m4v")
+VIDEO_EXTS = (".mp4", ".mov", ".mkv", ".webm", ".m4v")
 
 
 def load_used_items() -> set:
@@ -51,20 +51,54 @@ def download_from_google_drive(drive_url: str, used_items: set) -> tuple[str, st
     drive_id = extract_drive_id(drive_url)
 
     if "/folders/" in drive_url:
-        gdown.download_folder(
-            url=drive_url,
-            output=DRIVE_DIR,
-            quiet=False,
-            use_cookies=False,
-        )
+        # 1. List folder contents without downloading all 50 files at once
+        list_cmd = ["gdown", drive_url, "--json", "--quiet"]
+        res = subprocess.run(list_cmd, capture_output=True, text=True)
+        entries = []
+        if res.returncode == 0 and res.stdout.strip():
+            try:
+                entries = json.loads(res.stdout)
+            except json.JSONDecodeError:
+                entries = []
+
+        if entries:
+            for item in entries:
+                rel_path = item.get("path", "")
+                file_url = item.get("url", "")
+                fname = os.path.basename(rel_path)
+                if not fname.lower().endswith(VIDEO_EXTS):
+                    continue
+                tracking_key = f"{drive_id}:{fname}" if drive_id else fname
+                if tracking_key not in used_items and fname not in used_items:
+                    out_path = os.path.join(DRIVE_DIR, fname)
+                    print(f"Downloading single unused video from folder: {fname}")
+                    gdown.download(url=file_url, output=out_path, quiet=False, fuzzy=True)
+                    if os.path.exists(out_path) and os.path.getsize(out_path) > 0:
+                        return out_path, tracking_key
+            raise RuntimeError(
+                f"All video files listed in this Google Drive folder have already been processed in {USED_VIDEOS_FILE}."
+            )
+
+        # Fallback if --json listing wasn't supported for this folder structure
+        try:
+            gdown.download_folder(
+                url=drive_url,
+                output=DRIVE_DIR,
+                quiet=False,
+                use_cookies=False,
+            )
+        except Exception as e:
+            print(f"Note: Folder download stopped partway ({e}), checking already-downloaded files...")
     else:
         unique_name = f"drive_{drive_id}.mp4" if drive_id else f"drive_{int(time.time())}.mp4"
         out_path = os.path.join(DRIVE_DIR, unique_name)
         gdown.download(url=drive_url, output=out_path, quiet=False, fuzzy=True)
 
     files = []
-    for ext in VIDEO_EXTS:
-        files.extend(glob.glob(os.path.join(DRIVE_DIR, "**", ext), recursive=True))
+    for root, _, filenames in os.walk(DRIVE_DIR):
+        for fn in filenames:
+            if fn.lower().endswith(VIDEO_EXTS):
+                files.append(os.path.join(root, fn))
     files = sorted(set(files))
 
     if not files:
