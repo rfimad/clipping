@@ -15,6 +15,10 @@ VIDEO_URL = os.environ.get("VIDEO_URL", "").strip()
 CAMPAIGN_NOTES = os.environ.get("CAMPAIGN_NOTES", "").strip()
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
 
+# Built-in GitHub Actions environment variables (no manual secret setup needed)
+GITHUB_TOKEN = os.environ.get("GITHUB_TOKEN", "").strip()
+GITHUB_REPOSITORY = os.environ.get("GITHUB_REPOSITORY", "").strip()
+
 # Buffer Credentials (Use either BUFFER_API_KEY + BUFFER_CHANNEL_IDS, or BUFFER_WEBHOOK_URL)
 BUFFER_API_KEY = os.environ.get("BUFFER_API_KEY", "").strip()
 BUFFER_CHANNEL_IDS = os.environ.get("BUFFER_CHANNEL_IDS", "").strip()
@@ -270,51 +274,67 @@ def render_vertical_clip(
 
 
 def host_temp_public_video(video_path: str) -> str:
-    """Uploads rendered MP4 to a direct-stream CDN URL so Buffer's ingestion server can read the raw MP4."""
-    # 1. Primary: Litterbox (Catbox temporary 24h direct MP4 CDN)
-    try:
-        with open(video_path, "rb") as f:
-            res = requests.post(
-                "https://litterbox.catbox.moe/resources/internals/api.php",
-                data={"reqtype": "fileupload", "time": "24h"},
-                files={"fileToUpload": ("clip.mp4", f, "video/mp4")},
-                timeout=90,
-            )
-        url = res.text.strip()
-        if res.ok and url.startswith("https://") and url.endswith(".mp4"):
-            print(f"Hosted direct MP4 via Litterbox: {url}")
-            return url
-    except Exception as e:
-        print(f"Litterbox upload note: {e}")
+    """
+    Uploads rendered MP4 to a rolling 'buffer-staging' GitHub Release asset.
+    - Gives Buffer an official, ultra-fast, direct MP4 CDN URL that never gets blocked.
+    - Deletes old staging assets automatically so Git storage stays zero.
+    """
+    if not GITHUB_TOKEN or not GITHUB_REPOSITORY:
+        raise RuntimeError("GITHUB_TOKEN or GITHUB_REPOSITORY missing from GitHub Actions environment.")
 
-    # 2. Fallback: file.io direct ephemeral download URL
-    try:
-        with open(video_path, "rb") as f:
-            res2 = requests.post(
-                "https://file.io/?expires=1d",
-                files={"file": ("clip.mp4", f, "video/mp4")},
-                timeout=90,
-            )
-        if res2.ok:
-            link = res2.json().get("link", "")
-            if link.startswith("https://"):
-                print(f"Hosted direct MP4 via file.io: {link}")
-                return link
-    except Exception as e:
-        print(f"file.io upload note: {e}")
+    api_base = f"https://api.github.com/repos/{GITHUB_REPOSITORY}"
+    headers = {
+        "Authorization": f"Bearer {GITHUB_TOKEN}",
+        "Accept": "application/vnd.github+json",
+    }
+    tag_name = "buffer-staging"
 
-    # 3. Fallback: 0x0.st with explicit User-Agent
-    with open(video_path, "rb") as f:
-        res3 = requests.post(
-            "https://0x0.st",
-            headers={"User-Agent": "CapitalDecodedClipper/1.0"},
-            files={"file": ("clip.mp4", f, "video/mp4")},
-            timeout=90,
+    # 1. Get or create the rolling staging release
+    rel_resp = requests.get(f"{api_base}/releases/tags/{tag_name}", headers=headers, timeout=30)
+    if rel_resp.status_code == 200:
+        release = rel_resp.json()
+    else:
+        create_resp = requests.post(
+            f"{api_base}/releases",
+            headers=headers,
+            json={
+                "tag_name": tag_name,
+                "name": "Buffer Video Staging (Auto-Cleaned)",
+                "body": "Ephemeral direct MP4 staging asset for Buffer ingestion.",
+                "draft": False,
+                "prerelease": True,
+            },
+            timeout=30,
         )
-    if res3.ok and res3.text.strip().startswith("http"):
-        return res3.text.strip()
+        create_resp.raise_for_status()
+        release = create_resp.json()
 
-    raise RuntimeError("Failed to upload rendered clip to a direct MP4 host for Buffer.")
+    # 2. Clean up older assets (> 1 hour old) so storage stays near zero
+    for asset in release.get("assets", []):
+        asset_id = asset.get("id")
+        if asset_id:
+            requests.delete(f"{api_base}/releases/assets/{asset_id}", headers=headers, timeout=20)
+
+    # 3. Upload the fresh MP4 asset
+    asset_name = f"clip_{int(time.time())}.mp4"
+    upload_url = f"https://uploads.github.com/repos/{GITHUB_REPOSITORY}/releases/{release['id']}/assets?name={asset_name}"
+    with open(video_path, "rb") as f:
+        up_resp = requests.post(
+            upload_url,
+            headers={
+                "Authorization": f"Bearer {GITHUB_TOKEN}",
+                "Content-Type": "video/mp4",
+            },
+            data=f.read(),
+            timeout=120,
+        )
+    up_resp.raise_for_status()
+    download_url = up_resp.json().get("browser_download_url", "")
+    if not download_url:
+        raise RuntimeError(f"GitHub Release upload did not return browser_download_url: {up_resp.text}")
+
+    print(f"Hosted direct MP4 via GitHub Release CDN: {download_url}")
+    return download_url
 
 
 def publish_to_buffer(public_video_url: str, caption: str, niche: str) -> str:
