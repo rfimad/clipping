@@ -188,11 +188,28 @@ Return ONLY valid JSON with these exact keys:
   "caption": "<viral caption for Shorts/TikTok/Reels with a thought-provoking CTA question and 5-7 targeted niche hashtags>"
 }}
 """
-    response = client.models.generate_content(
-        model="gemini-3.8-flash",
-        contents=[uploaded, prompt],
-        config={"response_mime_type": "application/json"},
-    )
+    candidate_models = ["gemini-3.8-flash", "gemini-3.8-flash-lite", "gemini-3.5-flash"]
+    response = None
+    last_err = None
+
+    for attempt in range(1, 5):
+        model_name = candidate_models[(attempt - 1) % len(candidate_models)]
+        try:
+            print(f"Analyzing audio with {model_name} (attempt {attempt}/4)...")
+            response = client.models.generate_content(
+                model=model_name,
+                contents=[uploaded, prompt],
+                config={"response_mime_type": "application/json"},
+            )
+            break
+        except Exception as e:
+            last_err = e
+            print(f"Model {model_name} busy/unavailable ({e}). Waiting 8s before retry/fallback...")
+            time.sleep(8)
+
+    if response is None:
+        raise RuntimeError(f"All Gemini attempts failed after retries: {last_err}")
+
     data = json.loads(response.text)
     data["start_sec"] = max(0, min(max_start, int(data.get("start_sec", 0))))
     data["duration_sec"] = max(min_sec, min(duration_sec, int(data.get("duration_sec", clip_len))))
