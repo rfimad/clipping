@@ -56,7 +56,6 @@ def download_from_google_drive(drive_url: str, used_items: set) -> tuple[str, st
             output=DRIVE_DIR,
             quiet=False,
             use_cookies=False,
-            remaining_ok=True,
         )
     else:
         unique_name = f"drive_{drive_id}.mp4" if drive_id else f"drive_{int(time.time())}.mp4"
@@ -150,7 +149,7 @@ Return ONLY valid JSON with these exact keys:
   "detected_niche": "<2-4 word finance sub-niche, e.g. Gold & Forex Trading, Dividend Investing, Wealth Mindset>",
   "start_sec": <integer start timestamp in seconds between 0 and {max_start}>,
   "duration_sec": <integer between {min_sec} and {clip_len}>,
-  "overlay_tag": "<short top-left badge under 28 chars, e.g. @capitaldecoded13 or #ad | Code XYZ>",
+  "overlay_tag": "<short top-left disclosure badge under 28 chars, e.g. @capitaldecoded13 or #ad | Code XYZ>",
   "voiceover_script": "<punchy 55-75 word US English narration with a strong 3-second hook summarizing the sharpest financial insight>",
   "caption": "<viral caption for Shorts/TikTok/Reels with a thought-provoking CTA question and 5-7 targeted niche hashtags>"
 }}
