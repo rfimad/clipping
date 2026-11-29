@@ -1,4 +1,5 @@
 import os
+import re
 import glob
 import json
 import time
@@ -8,36 +9,21 @@ import requests
 import gdown
 import edge_tts
 from google import genai
-from google.oauth2.credentials import Credentials
-from google.auth.transport.requests import Request
-from googleapiclient.discovery import build
-from googleapiclient.http import MediaFileUpload
 
+# Runtime Inputs & Secrets
 VIDEO_URL = os.environ.get("VIDEO_URL", "").strip()
 CAMPAIGN_NOTES = os.environ.get("CAMPAIGN_NOTES", "").strip()
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
-YT_CLIENT_ID = os.environ.get("YT_CLIENT_ID", "").strip()
-YT_CLIENT_SECRET = os.environ.get("YT_CLIENT_SECRET", "").strip()
-YT_REFRESH_TOKEN = os.environ.get("YT_REFRESH_TOKEN", "").strip()
-TIKTOK_ACCESS_TOKEN = os.environ.get("TIKTOK_ACCESS_TOKEN", "").strip()
+
+# Buffer Credentials (Use either BUFFER_API_KEY + BUFFER_CHANNEL_IDS, or BUFFER_WEBHOOK_URL)
+BUFFER_API_KEY = os.environ.get("BUFFER_API_KEY", "").strip()
+BUFFER_CHANNEL_IDS = os.environ.get("BUFFER_CHANNEL_IDS", "").strip()  # Comma-separated Buffer Channel IDs
+BUFFER_WEBHOOK_URL = os.environ.get("BUFFER_WEBHOOK_URL", "").strip()
 
 USED_VIDEOS_FILE = "used_videos.txt"
 VOICE_NAME = "en-US-BrianNeural"
 DRIVE_DIR = "drive_footage"
 VIDEO_EXTS = ("*.mp4", "*.mov", "*.mkv", "*.webm", "*.m4v")
-
-
-def get_youtube_upload_client():
-    creds = Credentials(
-        token=None,
-        refresh_token=YT_REFRESH_TOKEN,
-        token_uri="https://oauth2.googleapis.com/token",
-        client_id=YT_CLIENT_ID,
-        client_secret=YT_CLIENT_SECRET,
-        scopes=["https://www.googleapis.com/auth/youtube.upload"],
-    )
-    creds.refresh(Request())
-    return build("youtube", "v3", credentials=creds)
 
 
 def load_used_items() -> set:
@@ -52,11 +38,17 @@ def save_used_item(item_key: str) -> None:
         f.write(f"{item_key}\n")
 
 
+def extract_drive_id(url: str) -> str:
+    match = re.search(r"(?:/d/|id=|/folders/)([a-zA-Z0-9_-]{15,})", url)
+    return match.group(1) if match else ""
+
+
 def download_from_google_drive(drive_url: str, used_items: set) -> tuple[str, str]:
     if not drive_url:
-        raise ValueError("VIDEO_URL is empty. Paste a Google Drive file or folder link.")
+        raise ValueError("VIDEO_URL is empty. Paste any Google Drive file or folder link.")
 
     os.makedirs(DRIVE_DIR, exist_ok=True)
+    drive_id = extract_drive_id(drive_url)
 
     if "/folders/" in drive_url:
         gdown.download_folder(
@@ -67,7 +59,8 @@ def download_from_google_drive(drive_url: str, used_items: set) -> tuple[str, st
             remaining_ok=True,
         )
     else:
-        out_path = os.path.join(DRIVE_DIR, "input_video.mp4")
+        unique_name = f"drive_{drive_id}.mp4" if drive_id else f"drive_{int(time.time())}.mp4"
+        out_path = os.path.join(DRIVE_DIR, unique_name)
         gdown.download(url=drive_url, output=out_path, quiet=False, fuzzy=True)
 
     files = []
@@ -77,16 +70,19 @@ def download_from_google_drive(drive_url: str, used_items: set) -> tuple[str, st
 
     if not files:
         raise RuntimeError(
-            "No video files (.mp4/.mov/.mkv) were downloaded from that Google Drive URL. "
-            "Ensure the Drive link is shared as 'Anyone with the link'."
+            "No video files were downloaded from that Google Drive URL. "
+            "Make sure the Drive file or folder is shared as 'Anyone with the link'."
         )
 
     for path in files:
         fname = os.path.basename(path)
-        if fname not in used_items:
-            return path, fname
+        tracking_key = f"{drive_id}:{fname}" if ("/folders/" in drive_url and drive_id) else fname
+        if tracking_key not in used_items and fname not in used_items:
+            return path, tracking_key
 
-    return files[0], os.path.basename(files[0])
+    raise RuntimeError(
+        f"All {len(files)} video(s) from this Google Drive link have already been processed in {USED_VIDEOS_FILE}."
+    )
 
 
 def get_video_duration(video_path: str) -> int:
@@ -104,7 +100,10 @@ def get_video_duration(video_path: str) -> int:
     return max(10, int(float(res.stdout.strip())))
 
 
-def analyze_video_with_gemini(video_path: str, duration_sec: int, notes: str) -> dict:
+def analyze_video_with_gemini(video_path: str, duration_sec: int, sponsor_notes: str) -> dict:
+    if not GEMINI_API_KEY:
+        raise ValueError("GEMINI_API_KEY secret is missing in GitHub Repository Secrets.")
+
     client = genai.Client(api_key=GEMINI_API_KEY)
 
     sample_audio = "drive_audio.mp3"
@@ -118,29 +117,42 @@ def analyze_video_with_gemini(video_path: str, duration_sec: int, notes: str) ->
         time.sleep(2)
         uploaded = client.files.get(name=uploaded.name)
 
-    clip_len = min(32, duration_sec)
+    min_sec = min(22, duration_sec)
+    clip_len = min(35, max(min_sec, 26), duration_sec)
     max_start = max(0, duration_sec - clip_len)
-    brief_text = (
-        notes
-        or "Campaign: Fundingpips Clipping | Promo Code: FPMOVEMENT (20% off) | "
-        "Highlight funded trading discipline, risk management, and mention code FPMOVEMENT for 20% off."
-    )
+
+    if sponsor_notes:
+        monetization_instructions = (
+            f"SPONSORED CAMPAIGN MODE: Follow these exact sponsor rules/codes: {sponsor_notes}. "
+            "Include '#ad' in overlay_tag and caption, and naturally deliver the sponsor offer in the voiceover."
+        )
+    else:
+        monetization_instructions = (
+            "ORGANIC MONETIZATION MODE (No active sponsor): Do NOT mention any promo codes or '#ad'. "
+            "Focus 100% on high-retention viral storytelling, curiosity hooks, and actionable financial wisdom "
+            "to maximize watch time, saves, and follower growth. Set overlay_tag to '@capitaldecoded13'."
+        )
 
     prompt = f"""
-You are a viral short-form finance & trading editor for @capitaldecoded13.
-Listen to this video's audio track (total duration {duration_sec}s) and pick ONE high-retention {clip_len}-second segment (start_sec between 0 and {max_start}).
+You are an elite viral short-form editor and scriptwriter for @capitaldecoded13 covering ALL finance niches:
+- Trading (Forex, Gold/XAUUSD, Futures, Options, Prop Firms, Technical Analysis)
+- Investing & Wealth (Stocks, Dividends, Real Estate, Macro Economics, Psychology of Money)
+- Business & Cashflow (Entrepreneurship, AI Automation, Side Hustles, High-Income Skills)
 
-Campaign Brief & Rules:
-{brief_text}
+Listen to this audio track (total duration {duration_sec}s):
+1. Automatically detect the exact finance sub-niche discussed in the audio.
+2. Pick ONE highest-retention segment between {min_sec} and {clip_len} seconds (start_sec between 0 and {max_start}).
+3. Apply these monetization rules:
+{monetization_instructions}
 
 Return ONLY valid JSON with these exact keys:
 {{
+  "detected_niche": "<2-4 word finance sub-niche, e.g. Gold & Forex Trading, Dividend Investing, Wealth Mindset>",
   "start_sec": <integer start timestamp in seconds between 0 and {max_start}>,
-  "duration_sec": <integer between {min(25, clip_len)} and {clip_len}>,
-  "overlay_tag": "<short top-left disclosure badge under 28 chars, e.g. #ad | Code FPMOVEMENT>",
-  "voiceover_script": "<punchy 60-75 word US English narration summarizing the key insight from this clip and following the campaign brief>",
-  "title": "<YouTube Shorts title under 70 chars including #Shorts #ad>",
-  "caption": "<TikTok/Shorts description with #ad #trading #finance and campaign promo code>"
+  "duration_sec": <integer between {min_sec} and {clip_len}>,
+  "overlay_tag": "<short top-left badge under 28 chars, e.g. @capitaldecoded13 or #ad | Code XYZ>",
+  "voiceover_script": "<punchy 55-75 word US English narration with a strong 3-second hook summarizing the sharpest financial insight>",
+  "caption": "<viral caption for Shorts/TikTok/Reels with a thought-provoking CTA question and 5-7 targeted niche hashtags>"
 }}
 """
     response = client.models.generate_content(
@@ -150,7 +162,7 @@ Return ONLY valid JSON with these exact keys:
     )
     data = json.loads(response.text)
     data["start_sec"] = max(0, min(max_start, int(data.get("start_sec", 0))))
-    data["duration_sec"] = max(10, min(duration_sec, int(data.get("duration_sec", clip_len))))
+    data["duration_sec"] = max(min_sec, min(duration_sec, int(data.get("duration_sec", clip_len))))
     return data
 
 
@@ -167,7 +179,7 @@ def render_vertical_clip(
     vo_mp3: str,
     final_mp4: str,
 ) -> None:
-    safe_tag = overlay_tag.replace(":", "").replace("'", "").strip() or "#ad | Code FPMOVEMENT"
+    safe_tag = re.sub(r"[:'\"\\]", "", overlay_tag).strip() or "@capitaldecoded13"
     vf_filter = (
         "scale=1080:1920:force_original_aspect_ratio=increase,"
         "crop=1080:1920,"
@@ -207,76 +219,105 @@ def render_vertical_clip(
     subprocess.run(ff_cmd, check=True)
 
 
-def upload_to_youtube(youtube, video_path: str, title: str, description: str) -> str:
-    body = {
-        "snippet": {
-            "title": title[:95],
-            "description": description,
-            "tags": ["Shorts", "ad", "trading", "finance", "propfirm"],
-            "categoryId": "27",
-        },
-        "status": {
-            "privacyStatus": "public",
-            "selfDeclaredMadeForKids": False,
-        },
-    }
-    media = MediaFileUpload(video_path, chunksize=-1, resumable=True, mimetype="video/mp4")
-    req = youtube.videos().insert(part="snippet,status", body=body, media_body=media)
-    resp = req.execute()
-    return f"https://youtube.com/shorts/{resp.get('id', '')}"
+def host_temp_public_video(video_path: str) -> str:
+    """Uploads rendered MP4 to an ephemeral public HTTPS URL so Buffer can ingest it with zero PC/Git storage."""
+    with open(video_path, "rb") as f:
+        res = requests.post("https://tmpfiles.org/api/v1/upload", files={"file": f}, timeout=90)
+    if res.ok:
+        url = res.json().get("data", {}).get("url", "")
+        if url:
+            return url.replace("https://tmpfiles.org/", "https://tmpfiles.org/dl/")
+
+    with open(video_path, "rb") as f:
+        res2 = requests.post("https://0x0.st", files={"file": f}, timeout=90)
+    if res2.ok and res2.text.strip().startswith("http"):
+        return res2.text.strip()
+
+    raise RuntimeError("Failed to upload rendered clip to temporary public host for Buffer ingestion.")
 
 
-def upload_to_tiktok_inbox(video_path: str) -> str:
-    if not TIKTOK_ACCESS_TOKEN:
-        return "Skipped (TIKTOK_ACCESS_TOKEN not set)"
-
-    file_size = os.path.getsize(video_path)
-    headers = {
-        "Authorization": f"Bearer {TIKTOK_ACCESS_TOKEN}",
-        "Content-Type": "application/json; charset=UTF-8",
-    }
-    init_res = requests.post(
-        "https://open.tiktokapis.com/v2/post/publish/inbox/video/init/",
-        headers=headers,
-        json={
-            "source_info": {
-                "source": "FILE_UPLOAD",
-                "video_size": file_size,
-                "chunk_size": file_size,
-                "total_chunk_count": 1,
-            }
-        },
-        timeout=30,
-    ).json()
-
-    data = init_res.get("data", {})
-    upload_url = data.get("upload_url")
-    if not upload_url:
-        return f"TikTok Init Warning: {init_res}"
-
-    with open(video_path, "rb") as vf:
-        put_res = requests.put(
-            upload_url,
-            headers={
-                "Content-Range": f"bytes 0-{file_size - 1}/{file_size}",
-                "Content-Type": "video/mp4",
+def publish_to_buffer(public_video_url: str, caption: str, niche: str) -> str:
+    # Option A: Buffer Webhook Bridge (Make.com / Zapier)
+    if BUFFER_WEBHOOK_URL:
+        resp = requests.post(
+            BUFFER_WEBHOOK_URL,
+            json={
+                "video_url": public_video_url,
+                "caption": caption,
+                "niche": niche,
             },
-            data=vf.read(),
-            timeout=120,
+            timeout=30,
         )
-    if put_res.status_code in (200, 201):
-        return f"Uploaded to Creator Inbox (publish_id: {data.get('publish_id', '')})"
-    return f"TikTok Upload HTTP {put_res.status_code}: {put_res.text}"
+        if resp.ok:
+            return f"Sent to Buffer via Webhook (HTTP {resp.status_code})"
+        raise RuntimeError(f"Buffer Webhook failed ({resp.status_code}): {resp.text}")
+
+    # Option B: Official Buffer GraphQL API (https://api.buffer.com)
+    if BUFFER_API_KEY and BUFFER_CHANNEL_IDS:
+        channel_ids = [c.strip() for c in BUFFER_CHANNEL_IDS.split(",") if c.strip()]
+        mutation = """
+        mutation CreateVideoPost($input: CreatePostInput!) {
+          createPost(input: $input) {
+            ... on PostActionSuccess {
+              post {
+                id
+              }
+            }
+            ... on MutationError {
+              message
+            }
+          }
+        }
+        """
+        results = []
+        for ch_id in channel_ids:
+            variables = {
+                "input": {
+                    "text": caption,
+                    "channelId": ch_id,
+                    "schedulingType": "automatic",
+                    "mode": "addToQueue",
+                    "assets": [
+                        {
+                            "video": {
+                                "url": public_video_url,
+                                "metadata": {"thumbnailOffset": 2000},
+                            }
+                        }
+                    ],
+                }
+            }
+            resp = requests.post(
+                "https://api.buffer.com",
+                headers={
+                    "Authorization": f"Bearer {BUFFER_API_KEY}",
+                    "Content-Type": "application/json",
+                },
+                json={"query": mutation, "variables": variables},
+                timeout=30,
+            )
+            data = resp.json()
+            create_res = data.get("data", {}).get("createPost", {})
+            if "post" in create_res:
+                results.append(f"{ch_id}: Queued (Post ID {create_res['post']['id']})")
+            else:
+                raise RuntimeError(f"Buffer GraphQL error on {ch_id}: {data}")
+        return " | ".join(results)
+
+    raise ValueError(
+        "Missing Buffer credentials! Add either BUFFER_WEBHOOK_URL or (BUFFER_API_KEY + BUFFER_CHANNEL_IDS) in GitHub Secrets."
+    )
 
 
 def main() -> None:
     used_items = load_used_items()
-    source_path, item_key = download_from_google_drive(VIDEO_URL, used_items)
+    source_path, tracking_key = download_from_google_drive(VIDEO_URL, used_items)
     total_duration = get_video_duration(source_path)
-    print(f"Downloaded from Google Drive: {item_key} ({total_duration}s)")
+    print(f"Downloaded from Google Drive: {tracking_key} ({total_duration}s)")
 
     plan = analyze_video_with_gemini(source_path, total_duration, CAMPAIGN_NOTES)
-    print(f"Gemini selected {plan['start_sec']}s for {plan['duration_sec']}s")
+    niche = plan.get("detected_niche", "Finance & Wealth")
+    print(f"Detected Niche: {niche} | Clip: {plan['start_sec']}s for {plan['duration_sec']}s")
 
     vo_file = "voiceover.mp3"
     final_file = "final_short.mp4"
@@ -285,25 +326,24 @@ def main() -> None:
         source_path,
         plan["start_sec"],
         plan["duration_sec"],
-        plan.get("overlay_tag", "#ad | Code FPMOVEMENT"),
+        plan.get("overlay_tag", "@capitaldecoded13"),
         vo_file,
         final_file,
     )
 
-    youtube = get_youtube_upload_client()
-    yt_url = upload_to_youtube(youtube, final_file, plan["title"], plan["caption"])
-    tt_status = upload_to_tiktok_inbox(final_file)
+    public_clip_url = host_temp_public_video(final_file)
+    buffer_status = publish_to_buffer(public_clip_url, plan["caption"], niche)
 
-    save_used_item(item_key)
+    save_used_item(tracking_key)
 
-    summary = f"""
-=== RUN COMPLETE ===
-Drive Source: {item_key}
-YouTube Shorts: {yt_url}
-TikTok Status: {tt_status}
-Caption: {plan['caption']}
-"""
-    print(summary)
+    print(
+        f"\n=== RUN COMPLETE ===\n"
+        f"Detected Niche: {niche}\n"
+        f"Drive Item: {tracking_key}\n"
+        f"Temp Video URL: {public_clip_url}\n"
+        f"Buffer Status: {buffer_status}\n"
+        f"Caption: {plan['caption']}\n"
+    )
 
 
 if __name__ == "__main__":
