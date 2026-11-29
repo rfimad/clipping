@@ -1,14 +1,14 @@
-name: CapitalDecoded Clipper (Google Drive Video Input)
+name: CapitalDecoded Global Finance Clipper
 
 on:
   workflow_dispatch:
     inputs:
       video_url:
-        description: "Paste Google Drive Video or Resources Folder URL (https://drive.google.com/...)"
+        description: "Paste ANY Google Drive Video or Folder URL"
         required: true
         type: string
       campaign_notes:
-        description: "Optional: Campaign name, promo code, or rules (defaults to Fundingpips FPMOVEMENT 20% off)"
+        description: "Optional: Sponsor promo code/tag (leave blank for pure organic finance niche monetization)"
         required: false
         default: ""
         type: string
@@ -32,17 +32,16 @@ jobs:
       - name: Install FFmpeg & Python Packages
         run: |
           sudo apt-get update && sudo apt-get install -y ffmpeg
-          pip install --upgrade gdown edge-tts google-genai google-api-python-client google-auth-oauthlib requests
+          pip install --upgrade gdown edge-tts google-genai requests
 
-      - name: Download Drive Video, Clip, Re-Voice & Publish
+      - name: Process Drive Video & Publish to Buffer
         env:
           VIDEO_URL: ${{ github.event.inputs.video_url }}
           CAMPAIGN_NOTES: ${{ github.event.inputs.campaign_notes }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
-          YT_CLIENT_ID: ${{ secrets.YT_CLIENT_ID }}
-          YT_CLIENT_SECRET: ${{ secrets.YT_CLIENT_SECRET }}
-          YT_REFRESH_TOKEN: ${{ secrets.YT_REFRESH_TOKEN }}
-          TIKTOK_ACCESS_TOKEN: ${{ secrets.TIKTOK_ACCESS_TOKEN }}
+          BUFFER_API_KEY: ${{ secrets.BUFFER_API_KEY }}
+          BUFFER_CHANNEL_IDS: ${{ secrets.BUFFER_CHANNEL_IDS }}
+          BUFFER_WEBHOOK_URL: ${{ secrets.BUFFER_WEBHOOK_URL }}
         run: python agent.py
 
       - name: Save Processed Video History
