@@ -1,52 +1,6 @@
-name: CapitalDecoded Global Finance Clipper
-
-on:
-  workflow_dispatch:
-    inputs:
-      video_url:
-        description: "Paste ANY Google Drive Video or Folder URL"
-        required: true
-        type: string
-      campaign_notes:
-        description: "Optional: Sponsor promo code/tag (leave blank for pure organic finance niche monetization)"
-        required: false
-        default: ""
-        type: string
-
-permissions:
-  contents: write
-
-jobs:
-  auto-clip-and-publish:
-    runs-on: ubuntu-latest
-
-    steps:
-      - name: Checkout Repository
-        uses: actions/checkout@v4
-
-      - name: Set Up Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.11"
-
-      - name: Install FFmpeg & Python Packages
-        run: |
-          sudo apt-get update && sudo apt-get install -y ffmpeg
-          pip install --upgrade gdown edge-tts google-genai requests
-
-      - name: Process Drive Video & Publish to Buffer
-        env:
-          VIDEO_URL: ${{ github.event.inputs.video_url }}
-          CAMPAIGN_NOTES: ${{ github.event.inputs.campaign_notes }}
-          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
-          BUFFER_API_KEY: ${{ secrets.BUFFER_API_KEY }}
-          BUFFER_CHANNEL_IDS: ${{ secrets.BUFFER_CHANNEL_IDS }}
-          BUFFER_WEBHOOK_URL: ${{ secrets.BUFFER_WEBHOOK_URL }}
-        run: python agent.py
-
-      - name: Save Processed Video History
-        run: |
-          git config --local user.email "action@github.com"
-          git config --local user.name "GitHub Action"
-          git add used_videos.txt
-          git diff --quiet && git diff --staged --quiet || (git commit -m "Log processed Drive clip" && git push)
+drive_footage/
+*.mp4
+*.mp3
+*.mov
+*.mkv
+__pycache__/
