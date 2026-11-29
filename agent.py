@@ -51,7 +51,7 @@ def download_from_google_drive(drive_url: str, used_items: set) -> tuple[str, st
     drive_id = extract_drive_id(drive_url)
 
     if "/folders/" in drive_url:
-        # 1. List folder contents without downloading all 50 files at once
+        # List folder contents without downloading all files at once
         list_cmd = ["gdown", drive_url, "--json", "--quiet"]
         res = subprocess.run(list_cmd, capture_output=True, text=True)
         entries = []
@@ -72,7 +72,7 @@ def download_from_google_drive(drive_url: str, used_items: set) -> tuple[str, st
                 if tracking_key not in used_items and fname not in used_items:
                     out_path = os.path.join(DRIVE_DIR, fname)
                     print(f"Downloading single unused video from folder: {fname}")
-                    gdown.download(url=file_url, output=out_path, quiet=False, fuzzy=True)
+                    gdown.download(url=file_url, output=out_path, quiet=False)
                     if os.path.exists(out_path) and os.path.getsize(out_path) > 0:
                         return out_path, tracking_key
             raise RuntimeError(
@@ -92,7 +92,7 @@ def download_from_google_drive(drive_url: str, used_items: set) -> tuple[str, st
     else:
         unique_name = f"drive_{drive_id}.mp4" if drive_id else f"drive_{int(time.time())}.mp4"
         out_path = os.path.join(DRIVE_DIR, unique_name)
-        gdown.download(url=drive_url, output=out_path, quiet=False, fuzzy=True)
+        gdown.download(url=drive_url, output=out_path, quiet=False)
 
     files = []
     for root, _, filenames in os.walk(DRIVE_DIR):
