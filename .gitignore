@@ -1,0 +1,6 @@
+drive_footage/
+*.mp4
+*.mp3
+*.mov
+*.mkv
+__pycache__/
