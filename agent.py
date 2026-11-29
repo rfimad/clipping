@@ -75,11 +75,17 @@ def download_from_google_drive(drive_url: str, used_items: set) -> tuple[str, st
                 if tracking_key not in used_items and fname not in used_items:
                     out_path = os.path.join(DRIVE_DIR, fname)
                     print(f"Downloading single unused video from folder: {fname}")
-                    gdown.download(url=file_url, output=out_path, quiet=False)
-                    if os.path.exists(out_path) and os.path.getsize(out_path) > 0:
-                        return out_path, tracking_key
+                    try:
+                        gdown.download(url=file_url, output=out_path, quiet=False)
+                        if os.path.exists(out_path) and os.path.getsize(out_path) > 0:
+                            return out_path, tracking_key
+                    except Exception as e:
+                        print(f"Skipping {fname} (Google Drive rate limit or access block: {e})")
+                        if os.path.exists(out_path):
+                            os.remove(out_path)
+                        continue
 
-        # Fallback to folder download if top-level entries were subfolders or already processed
+        # Fallback if top-level entries were subfolders or skipped
         try:
             gdown.download_folder(
                 url=drive_url,
@@ -103,8 +109,8 @@ def download_from_google_drive(drive_url: str, used_items: set) -> tuple[str, st
 
     if not files:
         raise RuntimeError(
-            "No video files were downloaded from that Google Drive URL. "
-            "Make sure the Drive file or folder is shared as 'Anyone with the link'."
+            "No downloadable video files were retrieved from that Google Drive URL. "
+            "Google Drive may have temporarily rate-limited anonymous downloads on that folder—try another Drive folder/file link or wait a few hours."
         )
 
     for path in files:
@@ -113,8 +119,7 @@ def download_from_google_drive(drive_url: str, used_items: set) -> tuple[str, st
         if tracking_key not in used_items and fname not in used_items:
             return path, tracking_key
 
-    # If all files in folder were already used, reset tracking for this folder and reuse the first video
-    print("All videos in folder were previously used; cycling back to first video.")
+    print("All available videos in folder were previously used; cycling back to first available video.")
     return files[0], os.path.basename(files[0])
 
 
