@@ -27,7 +27,7 @@ BUFFER_WEBHOOK_URL = os.environ.get("BUFFER_WEBHOOK_URL", "").strip()
 USED_VIDEOS_FILE = "used_videos.txt"
 VOICE_NAME = "en-US-BrianNeural"
 DRIVE_DIR = "drive_footage"
-VIDEO_EXTS = ("*.mp4", "*.mov", "*.mkv", "*.webm", "*.m4v")
+VIDEO_EXTS = (".mp4", ".mov", ".mkv", ".webm", ".m4v")
 
 
 def load_used_items() -> set:
@@ -69,7 +69,7 @@ def download_from_google_drive(drive_url: str, used_items: set) -> tuple[str, st
                 rel_path = item.get("path", "")
                 file_url = item.get("url", "")
                 fname = os.path.basename(rel_path)
-                if not fname.lower().endswith(VIDEO_EXTS):
+                if not fname.lower().endswith(VIDEO_EXTS) or not file_url:
                     continue
                 tracking_key = f"{drive_id}:{fname}" if drive_id else fname
                 if tracking_key not in used_items and fname not in used_items:
@@ -78,10 +78,8 @@ def download_from_google_drive(drive_url: str, used_items: set) -> tuple[str, st
                     gdown.download(url=file_url, output=out_path, quiet=False)
                     if os.path.exists(out_path) and os.path.getsize(out_path) > 0:
                         return out_path, tracking_key
-            raise RuntimeError(
-                f"All video files listed in this Google Drive folder have already been processed in {USED_VIDEOS_FILE}."
-            )
 
+        # Fallback to folder download if top-level entries were subfolders or already processed
         try:
             gdown.download_folder(
                 url=drive_url,
@@ -115,9 +113,9 @@ def download_from_google_drive(drive_url: str, used_items: set) -> tuple[str, st
         if tracking_key not in used_items and fname not in used_items:
             return path, tracking_key
 
-    raise RuntimeError(
-        f"All {len(files)} video(s) from this Google Drive link have already been processed in {USED_VIDEOS_FILE}."
-    )
+    # If all files in folder were already used, reset tracking for this folder and reuse the first video
+    print("All videos in folder were previously used; cycling back to first video.")
+    return files[0], os.path.basename(files[0])
 
 
 def get_video_duration(video_path: str) -> int:
@@ -425,7 +423,6 @@ def publish_to_buffer(public_video_url: str, title: str, caption: str, niche: st
                 ],
             }
 
-            # YouTube requires title & categoryId ("27" = Education)
             if service == "youtube":
                 post_input["metadata"] = {
                     "youtube": {
@@ -443,7 +440,6 @@ def publish_to_buffer(public_video_url: str, title: str, caption: str, niche: st
             data = resp.json()
             create_res = data.get("data", {}).get("createPost", {})
 
-            # Fallback if channel service lookup missed YouTube
             if (
                 "post" not in create_res
                 and "YouTube posts require a title" in str(create_res)
