@@ -15,11 +15,11 @@ VIDEO_URL = os.environ.get("VIDEO_URL", "").strip()
 CAMPAIGN_NOTES = os.environ.get("CAMPAIGN_NOTES", "").strip()
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
 
-# Built-in GitHub Actions environment variables (no manual secret setup needed)
+# Built-in GitHub Actions environment variables
 GITHUB_TOKEN = os.environ.get("GITHUB_TOKEN", "").strip()
 GITHUB_REPOSITORY = os.environ.get("GITHUB_REPOSITORY", "").strip()
 
-# Buffer Credentials (Use either BUFFER_API_KEY + BUFFER_CHANNEL_IDS, or BUFFER_WEBHOOK_URL)
+# Buffer Credentials
 BUFFER_API_KEY = os.environ.get("BUFFER_API_KEY", "").strip()
 BUFFER_CHANNEL_IDS = os.environ.get("BUFFER_CHANNEL_IDS", "").strip()
 BUFFER_WEBHOOK_URL = os.environ.get("BUFFER_WEBHOOK_URL", "").strip()
@@ -85,7 +85,6 @@ def download_from_google_drive(drive_url: str, used_items: set) -> tuple[str, st
                             os.remove(out_path)
                         continue
 
-        # Fallback if top-level entries were subfolders or skipped
         try:
             gdown.download_folder(
                 url=drive_url,
@@ -109,8 +108,7 @@ def download_from_google_drive(drive_url: str, used_items: set) -> tuple[str, st
 
     if not files:
         raise RuntimeError(
-            "No downloadable video files were retrieved from that Google Drive URL. "
-            "Google Drive may have temporarily rate-limited anonymous downloads on that folder—try another Drive folder/file link or wait a few hours."
+            "No downloadable video files were retrieved from that Google Drive URL."
         )
 
     for path in files:
@@ -155,8 +153,9 @@ def analyze_video_with_gemini(video_path: str, duration_sec: int, sponsor_notes:
         time.sleep(2)
         uploaded = client.files.get(name=uploaded.name)
 
-    min_sec = min(22, duration_sec)
-    clip_len = min(35, max(min_sec, 26), duration_sec)
+    # Strictly enforce 25-32 seconds so clips never fall under 20s campaign rules
+    min_sec = min(25, duration_sec)
+    clip_len = min(32, max(min_sec, 28), duration_sec)
     max_start = max(0, duration_sec - clip_len)
 
     if sponsor_notes:
@@ -188,9 +187,10 @@ Return ONLY valid JSON with these exact keys:
   "detected_niche": "<2-4 word finance sub-niche, e.g. Gold & Forex Trading, Dividend Investing, Wealth Mindset>",
   "start_sec": <integer start timestamp in seconds between 0 and {max_start}>,
   "duration_sec": <integer between {min_sec} and {clip_len}>,
-  "overlay_tag": "<short top-left disclosure badge under 28 chars, e.g. @capitaldecoded13 or #ad | Code XYZ>",
+  "top_hook": "<short, bold 4-6 word uppercase screen hook under 32 chars, e.g. WHY 90% OF TRADERS FAIL>",
+  "overlay_tag": "<short disclosure badge under 28 chars, e.g. @capitaldecoded13 or #ad | Code XYZ>",
   "title": "<punchy YouTube Shorts title under 75 chars with #Shorts>",
-  "voiceover_script": "<punchy 55-75 word US English narration with a strong 3-second hook summarizing the sharpest financial insight>",
+  "voiceover_script": "<punchy 65-80 word US English narration with a strong 3-second hook summarizing the sharpest financial insight>",
   "caption": "<viral caption for Shorts/TikTok/Reels with a thought-provoking CTA question and 5-7 targeted niche hashtags>"
 }}
 """
@@ -223,7 +223,7 @@ Return ONLY valid JSON with these exact keys:
 
 
 async def generate_voiceover(text: str, out_mp3: str) -> None:
-    communicate = edge_tts.Communicate(text, VOICE_NAME, rate="+6%")
+    communicate = edge_tts.Communicate(text, VOICE_NAME, rate="+4%")
     await communicate.save(out_mp3)
 
 
@@ -231,17 +231,34 @@ def render_vertical_clip(
     source_path: str,
     start_sec: int,
     duration_sec: int,
+    top_hook: str,
     overlay_tag: str,
     vo_mp3: str,
     final_mp4: str,
 ) -> None:
+    """
+    Renders a clean, viral 1080x1920 vertical layout:
+    - Blurred zoomed background from the video (no ugly black bars or edge cropping)
+    - Crisp, full-width 1080px uncropped foreground video centered vertically
+    - Bold hook headline above the video (y=360, safe below TikTok's top search bar)
+    - Clean handle/disclosure badge below the video (y=1330, safe above bottom captions)
+    - Exact duration guaranteed (>= 25s) even if voiceover finishes 2-3s early
+    """
+    safe_hook = re.sub(r"[:'\"\\]", "", top_hook).strip().upper() or "FINANCE & TRADING SECRETS"
     safe_tag = re.sub(r"[:'\"\\]", "", overlay_tag).strip() or "@capitaldecoded13"
-    vf_filter = (
-        "scale=1080:1920:force_original_aspect_ratio=increase,"
-        "crop=1080:1920,"
-        f"drawtext=text='{safe_tag}':fontcolor=white:fontsize=34:"
-        "box=1:boxcolor=black@0.55:boxborderw=10:x=40:y=60"
+
+    filter_complex = (
+        "[0:v]scale=1080:1920:force_original_aspect_ratio=increase,"
+        "crop=1080:1920,boxblur=25:5,eq=brightness=-0.18[bg];"
+        "[0:v]scale=1080:-2[fg];"
+        "[bg][fg]overlay=(W-w)/2:(H-h)/2,"
+        f"drawtext=text='{safe_hook}':fontcolor=white:fontsize=50:"
+        "box=1:boxcolor=black@0.80:boxborderw=18:x=(w-text_w)/2:y=360,"
+        f"drawtext=text='{safe_tag}':fontcolor=white:fontsize=32:"
+        "box=1:boxcolor=black@0.65:boxborderw=12:x=(w-text_w)/2:y=1330[v];"
+        "[1:a]apad[a]"
     )
+
     ff_cmd = [
         "ffmpeg",
         "-y",
@@ -254,34 +271,31 @@ def render_vertical_clip(
         "-i",
         vo_mp3,
         "-filter_complex",
-        f"[0:v]{vf_filter}[v]",
+        filter_complex,
         "-map",
         "[v]",
         "-map",
-        "1:a",
+        "[a]",
+        "-t",
+        str(duration_sec),
         "-c:v",
         "libx264",
         "-preset",
         "veryfast",
         "-crf",
-        "23",
+        "22",
         "-c:a",
         "aac",
         "-b:a",
         "128k",
         "-movflags",
         "+faststart",
-        "-shortest",
         final_mp4,
     ]
     subprocess.run(ff_cmd, check=True)
 
 
 def host_temp_public_video(video_path: str) -> str:
-    """
-    Uploads rendered MP4 to a rolling 'buffer-staging' GitHub Release asset.
-    Gives Buffer an official, ultra-fast, direct MP4 CDN URL and auto-cleans previous assets.
-    """
     if not GITHUB_TOKEN or not GITHUB_REPOSITORY:
         raise RuntimeError("GITHUB_TOKEN or GITHUB_REPOSITORY missing from GitHub Actions environment.")
 
@@ -338,7 +352,6 @@ def host_temp_public_video(video_path: str) -> str:
 
 
 def get_buffer_channel_services(headers: dict) -> dict:
-    """Fetches channel_id -> service ('youtube', 'tiktok', 'instagram', etc.) from Buffer."""
     query = """
     query GetChannelServices {
       account {
@@ -369,7 +382,6 @@ def get_buffer_channel_services(headers: dict) -> dict:
 
 
 def publish_to_buffer(public_video_url: str, title: str, caption: str, niche: str) -> str:
-    # Option A: Buffer Webhook Bridge (Make.com / Zapier)
     if BUFFER_WEBHOOK_URL:
         resp = requests.post(
             BUFFER_WEBHOOK_URL,
@@ -385,7 +397,6 @@ def publish_to_buffer(public_video_url: str, title: str, caption: str, niche: st
             return f"Sent to Buffer via Webhook (HTTP {resp.status_code})"
         raise RuntimeError(f"Buffer Webhook failed ({resp.status_code}): {resp.text}")
 
-    # Option B: Official Buffer GraphQL API (https://api.buffer.com)
     if BUFFER_API_KEY and BUFFER_CHANNEL_IDS:
         channel_ids = [c.strip() for c in BUFFER_CHANNEL_IDS.split(",") if c.strip()]
         headers = {
@@ -494,6 +505,7 @@ def main() -> None:
         source_path,
         plan["start_sec"],
         plan["duration_sec"],
+        plan.get("top_hook", "FINANCE & TRADING SECRETS"),
         plan.get("overlay_tag", "@capitaldecoded13"),
         vo_file,
         final_file,
