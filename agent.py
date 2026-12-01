@@ -55,36 +55,35 @@ def download_from_google_drive(drive_url: str, used_items: set) -> tuple[str, st
     drive_id = extract_drive_id(drive_url)
 
     if "/folders/" in drive_url:
-        # Discover folder & subfolder entries via gdown --json WITHOUT --quiet
-        entries = []
-        for cmd in (
-            ["gdown", "--folder", drive_url, "--json", "--remaining-ok"],
-            ["gdown", drive_url, "--json", "--remaining-ok"],
-        ):
-            res = subprocess.run(cmd, capture_output=True, text=True)
-            if res.stdout and res.stdout.strip():
-                try:
-                    parsed = json.loads(res.stdout.strip())
-                    if isinstance(parsed, list) and parsed:
-                        entries = parsed
-                        break
-                except json.JSONDecodeError:
-                    pass
+        # Use gdown's built-in skip_download=True to list all files in subfolders without downloading
+        folder_entries = []
+        try:
+            folder_entries = gdown.download_folder(
+                url=drive_url,
+                output=DRIVE_DIR,
+                quiet=True,
+                use_cookies=False,
+                skip_download=True,
+            ) or []
+        except Exception as e:
+            print(f"Note: Folder metadata scan warning ({e})")
 
-        if entries:
-            print(f"Discovered {len(entries)} total items in Drive folder tree.")
-            for item in entries:
-                rel_path = item.get("path", "")
-                file_url = item.get("url", "")
+        if folder_entries:
+            print(f"Discovered {len(folder_entries)} total items in Drive folder tree.")
+            for item in folder_entries:
+                file_id = getattr(item, "id", None)
+                rel_path = getattr(item, "path", "") or ""
                 fname = os.path.basename(rel_path)
-                if not fname.lower().endswith(VIDEO_EXTS) or not file_url:
+                if not file_id or not fname.lower().endswith(VIDEO_EXTS):
                     continue
+
                 tracking_key = f"{drive_id}:{fname}" if drive_id else fname
                 if tracking_key not in used_items and fname not in used_items:
                     out_path = os.path.join(DRIVE_DIR, fname)
+                    file_url = f"https://drive.google.com/uc?id={file_id}"
                     print(f"Downloading single unused video: {rel_path}")
                     try:
-                        gdown.download(url=file_url, output=out_path, quiet=False, fuzzy=True)
+                        gdown.download(url=file_url, output=out_path, quiet=False)
                         if os.path.exists(out_path) and os.path.getsize(out_path) > 10_000:
                             return out_path, tracking_key
                     except Exception as e:
@@ -97,14 +96,13 @@ def download_from_google_drive(drive_url: str, used_items: set) -> tuple[str, st
                 "Try again later or pass a single file URL."
             )
 
-        # Fallback only if --json returned nothing
+        # Fallback only if skip_download=True returned nothing
         try:
             gdown.download_folder(
                 url=drive_url,
                 output=DRIVE_DIR,
                 quiet=False,
                 use_cookies=False,
-                remaining_ok=True,
             )
         except Exception as e:
             print(f"Note: Folder download stopped partway ({e}), checking already-downloaded files...")
