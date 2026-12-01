@@ -109,7 +109,8 @@ def download_from_google_drive(drive_url: str, used_items: set) -> tuple[str, st
     else:
         unique_name = f"drive_{drive_id}.mp4" if drive_id else f"drive_{int(time.time())}.mp4"
         out_path = os.path.join(DRIVE_DIR, unique_name)
-        gdown.download(url=drive_url, output=out_path, quiet=False, fuzzy=True)
+        direct_url = f"https://drive.google.com/uc?id={drive_id}" if drive_id else drive_url
+        gdown.download(url=direct_url, output=out_path, quiet=False)
 
     files = []
     for root, _, filenames in os.walk(DRIVE_DIR):
