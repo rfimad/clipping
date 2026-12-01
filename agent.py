@@ -250,12 +250,10 @@ def render_vertical_clip(
     final_mp4: str,
 ) -> None:
     """
-    Renders a clean, viral 1080x1920 vertical layout:
-    - Blurred zoomed background from the video (no ugly black bars or edge cropping)
-    - Crisp, full-width 1080px uncropped foreground video centered vertically
-    - Bold hook headline above the video (y=360, safe below TikTok's top search bar)
-    - Clean handle/disclosure badge below the video (y=1330, safe above bottom captions)
-    - Exact duration guaranteed (>= 25s) even if voiceover finishes 2-3s early
+    Renders a TikTok/Shorts/Reels-compliant 1080x1920 vertical MP4:
+    - 8-bit yuv420p H.264 High@L4.1 at constant 30fps (prevents 10-bit 4K source rejections on TikTok)
+    - 44.1 kHz stereo AAC audio
+    - Blurred zoomed background + uncropped 1080px foreground + safe-zone hook & disclosure badge
     """
     safe_hook = re.sub(r"[:'\"\\]", "", top_hook).strip().upper() or "FINANCE & TRADING SECRETS"
     safe_tag = re.sub(r"[:'\"\\]", "", overlay_tag).strip() or "@capitaldecoded13"
@@ -291,14 +289,26 @@ def render_vertical_clip(
         "[a]",
         "-t",
         str(duration_sec),
+        "-r",
+        "30",
         "-c:v",
         "libx264",
+        "-profile:v",
+        "high",
+        "-level",
+        "4.1",
+        "-pix_fmt",
+        "yuv420p",
         "-preset",
         "veryfast",
         "-crf",
         "22",
         "-c:a",
         "aac",
+        "-ar",
+        "44100",
+        "-ac",
+        "2",
         "-b:a",
         "128k",
         "-movflags",
@@ -338,7 +348,13 @@ def host_temp_public_video(video_path: str) -> str:
         create_resp.raise_for_status()
         release = create_resp.json()
 
-    for asset in release.get("assets", []):
+    # Keep the 10 most recent staging assets so queued Buffer/TikTok posts can still fetch older clips
+    existing_assets = sorted(
+        release.get("assets", []),
+        key=lambda a: a.get("created_at", ""),
+        reverse=True,
+    )
+    for asset in existing_assets[10:]:
         asset_id = asset.get("id")
         if asset_id:
             requests.delete(f"{api_base}/releases/assets/{asset_id}", headers=headers, timeout=20)
@@ -360,6 +376,7 @@ def host_temp_public_video(video_path: str) -> str:
     if not download_url:
         raise RuntimeError(f"GitHub Release upload did not return browser_download_url: {up_resp.text}")
 
+    time.sleep(3)
     print(f"Hosted direct MP4 via GitHub Release CDN: {download_url}")
     return download_url
 
