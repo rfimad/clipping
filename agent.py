@@ -207,14 +207,20 @@ Return ONLY valid JSON with these exact keys:
   "caption": "<viral caption for Shorts/TikTok/Reels with a thought-provoking CTA question and 5-7 targeted niche hashtags>"
 }}
 """
-    candidate_models = ["gemini-3.5-flash", "gemini-3.8-flash"]
+    candidate_models = [
+        "gemini-3.8-flash",
+        "gemini-3.6-flash",
+        "gemini-3.5-flash-lite",
+        "gemini-4-hydrogen",
+    ]
+    backoff_seconds = [10, 20, 30, 45, 60, 60]
     response = None
     last_err = None
 
-    for attempt in range(1, 5):
+    for attempt, wait_sec in enumerate(backoff_seconds, start=1):
         model_name = candidate_models[(attempt - 1) % len(candidate_models)]
         try:
-            print(f"Analyzing audio with {model_name} (attempt {attempt}/4)...")
+            print(f"Analyzing audio with {model_name} (attempt {attempt}/{len(backoff_seconds)})...")
             response = client.models.generate_content(
                 model=model_name,
                 contents=[uploaded, prompt],
@@ -223,8 +229,8 @@ Return ONLY valid JSON with these exact keys:
             break
         except Exception as e:
             last_err = e
-            print(f"Model {model_name} busy/unavailable ({e}). Waiting 6s before retry...")
-            time.sleep(6)
+            print(f"Model {model_name} busy/unavailable ({e}). Waiting {wait_sec}s before retry...")
+            time.sleep(wait_sec)
 
     if response is None:
         raise RuntimeError(f"All Gemini attempts failed after retries: {last_err}")
@@ -309,253 +315,3 @@ def render_vertical_clip(
         "44100",
         "-ac",
         "2",
-        "-b:a",
-        "128k",
-        "-movflags",
-        "+faststart",
-        final_mp4,
-    ]
-    subprocess.run(ff_cmd, check=True)
-
-
-def host_temp_public_video(video_path: str) -> str:
-    if not GITHUB_TOKEN or not GITHUB_REPOSITORY:
-        raise RuntimeError("GITHUB_TOKEN or GITHUB_REPOSITORY missing from GitHub Actions environment.")
-
-    api_base = f"https://api.github.com/repos/{GITHUB_REPOSITORY}"
-    headers = {
-        "Authorization": f"Bearer {GITHUB_TOKEN}",
-        "Accept": "application/vnd.github+json",
-    }
-    tag_name = "buffer-staging"
-
-    rel_resp = requests.get(f"{api_base}/releases/tags/{tag_name}", headers=headers, timeout=30)
-    if rel_resp.status_code == 200:
-        release = rel_resp.json()
-    else:
-        create_resp = requests.post(
-            f"{api_base}/releases",
-            headers=headers,
-            json={
-                "tag_name": tag_name,
-                "name": "Buffer Video Staging (Auto-Cleaned)",
-                "body": "Ephemeral direct MP4 staging asset for Buffer ingestion.",
-                "draft": False,
-                "prerelease": True,
-            },
-            timeout=30,
-        )
-        create_resp.raise_for_status()
-        release = create_resp.json()
-
-    # Keep the 10 most recent staging assets so queued Buffer/TikTok posts can still fetch older clips
-    existing_assets = sorted(
-        release.get("assets", []),
-        key=lambda a: a.get("created_at", ""),
-        reverse=True,
-    )
-    for asset in existing_assets[10:]:
-        asset_id = asset.get("id")
-        if asset_id:
-            requests.delete(f"{api_base}/releases/assets/{asset_id}", headers=headers, timeout=20)
-
-    asset_name = f"clip_{int(time.time())}.mp4"
-    upload_url = f"https://uploads.github.com/repos/{GITHUB_REPOSITORY}/releases/{release['id']}/assets?name={asset_name}"
-    with open(video_path, "rb") as f:
-        up_resp = requests.post(
-            upload_url,
-            headers={
-                "Authorization": f"Bearer {GITHUB_TOKEN}",
-                "Content-Type": "video/mp4",
-            },
-            data=f.read(),
-            timeout=120,
-        )
-    up_resp.raise_for_status()
-    download_url = up_resp.json().get("browser_download_url", "")
-    if not download_url:
-        raise RuntimeError(f"GitHub Release upload did not return browser_download_url: {up_resp.text}")
-
-    time.sleep(3)
-    print(f"Hosted direct MP4 via GitHub Release CDN: {download_url}")
-    return download_url
-
-
-def get_buffer_channel_services(headers: dict) -> dict:
-    query = """
-    query GetChannelServices {
-      account {
-        organizations {
-          channels {
-            id
-            service
-          }
-        }
-      }
-    }
-    """
-    try:
-        resp = requests.post(
-            "https://api.buffer.com",
-            headers=headers,
-            json={"query": query},
-            timeout=20,
-        )
-        orgs = resp.json().get("data", {}).get("account", {}).get("organizations", [])
-        mapping = {}
-        for org in orgs:
-            for ch in org.get("channels", []):
-                mapping[ch["id"]] = str(ch.get("service", "")).lower()
-        return mapping
-    except Exception:
-        return {}
-
-
-def publish_to_buffer(public_video_url: str, title: str, caption: str, niche: str) -> str:
-    if BUFFER_WEBHOOK_URL:
-        resp = requests.post(
-            BUFFER_WEBHOOK_URL,
-            json={
-                "video_url": public_video_url,
-                "title": title,
-                "caption": caption,
-                "niche": niche,
-            },
-            timeout=30,
-        )
-        if resp.ok:
-            return f"Sent to Buffer via Webhook (HTTP {resp.status_code})"
-        raise RuntimeError(f"Buffer Webhook failed ({resp.status_code}): {resp.text}")
-
-    if BUFFER_API_KEY and BUFFER_CHANNEL_IDS:
-        channel_ids = [c.strip() for c in BUFFER_CHANNEL_IDS.split(",") if c.strip()]
-        headers = {
-            "Authorization": f"Bearer {BUFFER_API_KEY}",
-            "Content-Type": "application/json",
-        }
-        channel_services = get_buffer_channel_services(headers)
-
-        mutation = """
-        mutation CreateVideoPost($input: CreatePostInput!) {
-          createPost(input: $input) {
-            ... on PostActionSuccess {
-              post {
-                id
-              }
-            }
-            ... on MutationError {
-              message
-            }
-          }
-        }
-        """
-        results = []
-        clean_title = (title or caption.split("\n")[0])[:95].strip() or "Finance & Trading Insights #Shorts"
-
-        for ch_id in channel_ids:
-            service = channel_services.get(ch_id, "")
-            post_input = {
-                "text": caption,
-                "channelId": ch_id,
-                "schedulingType": "automatic",
-                "mode": "addToQueue",
-                "assets": [
-                    {
-                        "video": {
-                            "url": public_video_url,
-                            "metadata": {"thumbnailOffset": 2000},
-                        }
-                    }
-                ],
-            }
-
-            if service == "youtube":
-                post_input["metadata"] = {
-                    "youtube": {
-                        "title": clean_title,
-                        "categoryId": "27",
-                    }
-                }
-
-            resp = requests.post(
-                "https://api.buffer.com",
-                headers=headers,
-                json={"query": mutation, "variables": {"input": post_input}},
-                timeout=30,
-            )
-            data = resp.json()
-            create_res = data.get("data", {}).get("createPost", {})
-
-            if (
-                "post" not in create_res
-                and "YouTube posts require a title" in str(create_res)
-                and "metadata" not in post_input
-            ):
-                post_input["metadata"] = {
-                    "youtube": {
-                        "title": clean_title,
-                        "categoryId": "27",
-                    }
-                }
-                resp = requests.post(
-                    "https://api.buffer.com",
-                    headers=headers,
-                    json={"query": mutation, "variables": {"input": post_input}},
-                    timeout=30,
-                )
-                data = resp.json()
-                create_res = data.get("data", {}).get("createPost", {})
-
-            if "post" in create_res:
-                results.append(f"{ch_id} ({service or 'channel'}): Queued (Post ID {create_res['post']['id']})")
-            else:
-                raise RuntimeError(f"Buffer GraphQL error on {ch_id}: {data}")
-        return " | ".join(results)
-
-    raise ValueError(
-        "Missing Buffer credentials! Add either BUFFER_WEBHOOK_URL or (BUFFER_API_KEY + BUFFER_CHANNEL_IDS) in GitHub Secrets."
-    )
-
-
-def main() -> None:
-    used_items = load_used_items()
-    source_path, tracking_key = download_from_google_drive(VIDEO_URL, used_items)
-    total_duration = get_video_duration(source_path)
-    print(f"Downloaded from Google Drive: {tracking_key} ({total_duration}s)")
-
-    plan = analyze_video_with_gemini(source_path, total_duration, CAMPAIGN_NOTES)
-    niche = plan.get("detected_niche", "Finance & Wealth")
-    title = plan.get("title", "Finance & Trading Breakdown #Shorts")
-    print(f"Detected Niche: {niche} | Clip: {plan['start_sec']}s for {plan['duration_sec']}s")
-
-    vo_file = "voiceover.mp3"
-    final_file = "final_short.mp4"
-    asyncio.run(generate_voiceover(plan["voiceover_script"], vo_file))
-    render_vertical_clip(
-        source_path,
-        plan["start_sec"],
-        plan["duration_sec"],
-        plan.get("top_hook", "FINANCE & TRADING SECRETS"),
-        plan.get("overlay_tag", "@capitaldecoded13"),
-        vo_file,
-        final_file,
-    )
-
-    public_clip_url = host_temp_public_video(final_file)
-    buffer_status = publish_to_buffer(public_clip_url, title, plan["caption"], niche)
-
-    save_used_item(tracking_key)
-
-    print(
-        f"\n=== RUN COMPLETE ===\n"
-        f"Detected Niche: {niche}\n"
-        f"Drive Item: {tracking_key}\n"
-        f"Title: {title}\n"
-        f"Temp Video URL: {public_clip_url}\n"
-        f"Buffer Status: {buffer_status}\n"
-        f"Caption: {plan['caption']}\n"
-    )
-
-
-if __name__ == "__main__":
-    main()
