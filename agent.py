@@ -1,6 +1,5 @@
 import os
 import re
-import glob
 import json
 import time
 import asyncio
@@ -10,19 +9,27 @@ import gdown
 import edge_tts
 from google import genai
 
-# Runtime Inputs & Secrets
-VIDEO_URL = os.environ.get("VIDEO_URL", "").strip()
-CAMPAIGN_NOTES = os.environ.get("CAMPAIGN_NOTES", "").strip()
+# Runtime Inputs & Secrets (supports both manual workflow_dispatch and automatic schedule)
+VIDEO_URL = (
+    os.environ.get("VIDEO_URL", "").strip()
+    or os.environ.get("DEFAULT_VIDEO_URL", "").strip()
+)
+CAMPAIGN_NOTES = (
+    os.environ.get("CAMPAIGN_NOTES", "").strip()
+    or os.environ.get("DEFAULT_CAMPAIGN_NOTES", "").strip()
+)
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
 
 # Built-in GitHub Actions environment variables
 GITHUB_TOKEN = os.environ.get("GITHUB_TOKEN", "").strip()
 GITHUB_REPOSITORY = os.environ.get("GITHUB_REPOSITORY", "").strip()
 
-# Buffer Credentials
+# Buffer & Telegram Credentials
 BUFFER_API_KEY = os.environ.get("BUFFER_API_KEY", "").strip()
 BUFFER_CHANNEL_IDS = os.environ.get("BUFFER_CHANNEL_IDS", "").strip()
 BUFFER_WEBHOOK_URL = os.environ.get("BUFFER_WEBHOOK_URL", "").strip()
+TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
+TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
 
 USED_VIDEOS_FILE = "used_videos.txt"
 VOICE_NAME = "en-US-BrianNeural"
@@ -47,9 +54,28 @@ def extract_drive_id(url: str) -> str:
     return match.group(1) if match else ""
 
 
+def send_telegram_alert(message: str) -> None:
+    if not (TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID):
+        return
+    try:
+        requests.post(
+            f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage",
+            json={
+                "chat_id": TELEGRAM_CHAT_ID,
+                "text": message,
+                "disable_web_page_preview": True,
+            },
+            timeout=15,
+        )
+    except Exception as e:
+        print(f"Telegram alert warning: {e}")
+
+
 def download_from_google_drive(drive_url: str, used_items: set) -> tuple[str, str]:
     if not drive_url:
-        raise ValueError("VIDEO_URL is empty. Paste any Google Drive file or folder link.")
+        raise ValueError(
+            "VIDEO_URL and DEFAULT_VIDEO_URL are both empty. Add DEFAULT_VIDEO_URL in GitHub Secrets."
+        )
 
     os.makedirs(DRIVE_DIR, exist_ok=True)
     drive_id = extract_drive_id(drive_url)
@@ -91,8 +117,8 @@ def download_from_google_drive(drive_url: str, used_items: set) -> tuple[str, st
                         os.remove(out_path)
 
             raise RuntimeError(
-                "All unused videos in that Google Drive folder are currently rate-limited by Google Drive (24h quota). "
-                "Try again later or pass a single file URL."
+                "All unused videos in your Google Drive queue folder are either processed or rate-limited. "
+                "Copy new videos into your Drive queue folder."
             )
 
         try:
@@ -118,9 +144,7 @@ def download_from_google_drive(drive_url: str, used_items: set) -> tuple[str, st
     files = sorted(set(files))
 
     if not files:
-        raise RuntimeError(
-            "No downloadable video files were retrieved from that Google Drive URL."
-        )
+        raise RuntimeError("No downloadable video files were retrieved from that Google Drive URL.")
 
     for path in files:
         fname = os.path.basename(path)
@@ -151,10 +175,8 @@ def analyze_video_with_gemini(video_path: str, duration_sec: int, sponsor_notes:
     if not GEMINI_API_KEY:
         raise ValueError("GEMINI_API_KEY secret is missing in GitHub Repository Secrets.")
 
-    # Timeout in google-genai HttpOptions is in MILLISECONDS (90_000 = 90 seconds)
     client = genai.Client(api_key=GEMINI_API_KEY, http_options={"timeout": 90_000})
 
-    # Cap sample audio at 720s (12 min) & 24kbps (~2MB) for fast upload & instant Gemini processing
     analyze_window = min(duration_sec, 720)
     sample_audio = "drive_audio.mp3"
     subprocess.run(
@@ -561,6 +583,14 @@ def main() -> None:
     buffer_status = publish_to_buffer(public_clip_url, title, plan["caption"], niche)
 
     save_used_item(tracking_key)
+
+    send_telegram_alert(
+        f"🎬 Clip Queued in Buffer!\n\n"
+        f"📂 Source: {tracking_key}\n"
+        f"📊 Niche: {niche}\n"
+        f"📝 Title: {title}\n"
+        f"⏳ You will receive the live TikTok link here once Buffer publishes it."
+    )
 
     print(
         f"\n=== RUN COMPLETE ===\n"
