@@ -171,6 +171,37 @@ def get_video_duration(video_path: str) -> int:
     return max(10, int(float(res.stdout.strip())))
 
 
+def call_gemini_with_retry(client: genai.Client, contents: list, prompt: str) -> dict:
+    candidate_models = [
+        "gemini-3.5-flash-lite",
+        "gemini-3.8-flash",
+        "gemini-3.5-flash",
+    ]
+    backoff_seconds = [4, 8, 12, 15]
+    response = None
+    last_err = None
+
+    for attempt, wait_sec in enumerate(backoff_seconds, start=1):
+        model_name = candidate_models[(attempt - 1) % len(candidate_models)]
+        try:
+            print(f"Calling {model_name} (attempt {attempt}/{len(backoff_seconds)})...")
+            response = client.models.generate_content(
+                model=model_name,
+                contents=[*contents, prompt],
+                config={"response_mime_type": "application/json"},
+            )
+            break
+        except Exception as e:
+            last_err = e
+            print(f"Model {model_name} busy/unavailable ({e}). Waiting {wait_sec}s before retry...")
+            time.sleep(wait_sec)
+
+    if response is None:
+        raise RuntimeError(f"All Gemini attempts failed after retries: {last_err}")
+
+    return json.loads(response.text)
+
+
 def analyze_video_with_gemini(video_path: str, duration_sec: int, sponsor_notes: str) -> dict:
     if not GEMINI_API_KEY:
         raise ValueError("GEMINI_API_KEY secret is missing in GitHub Repository Secrets.")
@@ -207,32 +238,34 @@ def analyze_video_with_gemini(video_path: str, duration_sec: int, sponsor_notes:
         time.sleep(2)
         uploaded = client.files.get(name=uploaded.name)
 
-    min_sec = min(25, analyze_window)
-    clip_len = min(32, max(min_sec, 28), analyze_window)
+    # Tighter 20-26s high-retention window to maximize TikTok completion & rewatch rate
+    min_sec = min(20, analyze_window)
+    clip_len = min(26, max(min_sec, 24), analyze_window)
     max_start = max(0, analyze_window - clip_len)
 
     if sponsor_notes:
         monetization_instructions = (
             f"SPONSORED CAMPAIGN MODE: Follow these exact sponsor rules/codes: {sponsor_notes}. "
-            "Include '#ad' in overlay_tag, title, and caption, and naturally deliver the sponsor offer in the voiceover."
+            "Include '#ad' in overlay_tag, title, and caption."
         )
     else:
         monetization_instructions = (
             "ORGANIC MONETIZATION MODE (No active sponsor): Do NOT mention any promo codes or '#ad'. "
-            "Focus 100% on high-retention viral storytelling, curiosity hooks, and actionable financial wisdom "
-            "to maximize watch time, saves, and follower growth. Set overlay_tag to '@capitaldecoded13'."
+            "Focus 100% on high-retention viral storytelling, curiosity hooks, and actionable financial wisdom. "
+            "Set overlay_tag to '@capitaldecoded13'."
         )
 
     prompt = f"""
-You are an elite viral short-form editor and scriptwriter for @capitaldecoded13 covering ALL finance niches:
+You are an elite viral short-form editor for @capitaldecoded13 covering ALL finance niches:
 - Trading (Forex, Gold/XAUUSD, Futures, Options, Prop Firms, Technical Analysis)
 - Investing & Wealth (Stocks, Dividends, Real Estate, Macro Economics, Psychology of Money)
 - Business & Cashflow (Entrepreneurship, AI Automation, Side Hustles, High-Income Skills)
 
 Listen to this audio track (total duration {analyze_window}s):
 1. Automatically detect the exact finance sub-niche discussed in the audio.
-2. Pick ONE highest-retention segment between {min_sec} and {clip_len} seconds (start_sec between 0 and {max_start}).
-3. Apply these monetization rules:
+2. Pick ONE highest-retention spoken segment between {min_sec} and {clip_len} seconds (start_sec between 0 and {max_start}) that starts immediately on a strong hook, bold claim, or emotional turning point (never start on silence or slow greetings).
+3. Determine if the selected segment has clear spoken narration/dialogue (`has_speech`: true or false).
+4. Apply these monetization rules:
 {monetization_instructions}
 
 Return ONLY valid JSON with these exact keys:
@@ -240,49 +273,171 @@ Return ONLY valid JSON with these exact keys:
   "detected_niche": "<2-4 word finance sub-niche, e.g. Gold & Forex Trading, Dividend Investing, Wealth Mindset>",
   "start_sec": <integer start timestamp in seconds between 0 and {max_start}>,
   "duration_sec": <integer between {min_sec} and {clip_len}>,
+  "has_speech": <boolean true if human voice speaks clearly in this segment, false if silent/music only>,
   "top_hook": "<short, bold 4-6 word uppercase screen hook under 32 chars, e.g. WHY 90% OF TRADERS FAIL>",
   "overlay_tag": "<short disclosure badge under 28 chars, e.g. @capitaldecoded13 or #ad | Code XYZ>",
   "title": "<punchy YouTube Shorts title under 75 chars with #Shorts>",
-  "voiceover_script": "<punchy 65-80 word US English narration with a strong 3-second hook summarizing the sharpest financial insight>",
+  "fallback_voiceover": "<punchy 55-65 word US English narration used ONLY if has_speech is false>",
   "caption": "<viral caption for Shorts/TikTok/Reels with a thought-provoking CTA question and 5-7 targeted niche hashtags>"
 }}
 """
-    candidate_models = [
-        "gemini-3.5-flash-lite",
-        "gemini-3.8-flash",
-        "gemini-3.5-flash",
-    ]
-    backoff_seconds = [4, 8, 12, 15]
-    response = None
-    last_err = None
-
-    for attempt, wait_sec in enumerate(backoff_seconds, start=1):
-        model_name = candidate_models[(attempt - 1) % len(candidate_models)]
-        try:
-            print(f"Analyzing audio with {model_name} (attempt {attempt}/{len(backoff_seconds)})...")
-            response = client.models.generate_content(
-                model=model_name,
-                contents=[uploaded, prompt],
-                config={"response_mime_type": "application/json"},
-            )
-            break
-        except Exception as e:
-            last_err = e
-            print(f"Model {model_name} busy/unavailable ({e}). Waiting {wait_sec}s before retry...")
-            time.sleep(wait_sec)
-
-    if response is None:
-        raise RuntimeError(f"All Gemini attempts failed after retries: {last_err}")
-
-    data = json.loads(response.text)
+    data = call_gemini_with_retry(client, [uploaded], prompt)
     data["start_sec"] = max(0, min(max_start, int(data.get("start_sec", 0))))
     data["duration_sec"] = max(min_sec, min(analyze_window, int(data.get("duration_sec", clip_len))))
     return data
 
 
 async def generate_voiceover(text: str, out_mp3: str) -> None:
-    communicate = edge_tts.Communicate(text, VOICE_NAME, rate="+4%")
+    communicate = edge_tts.Communicate(text, VOICE_NAME, rate="+5%")
     await communicate.save(out_mp3)
+
+
+def prepare_clip_audio(
+    source_path: str,
+    start_sec: int,
+    duration_sec: int,
+    has_speech: bool,
+    fallback_script: str,
+    out_audio_wav: str,
+) -> float:
+    """
+    Extracts and normalizes the original speaker's audio (with tight silence trimming),
+    or generates a fallback TTS track if the clip is silent. Returns actual output audio duration.
+    """
+    if has_speech:
+        raw_clip_wav = "raw_clip_audio.wav"
+        subprocess.run(
+            [
+                "ffmpeg",
+                "-y",
+                "-ss",
+                str(start_sec),
+                "-t",
+                str(duration_sec),
+                "-i",
+                source_path,
+                "-vn",
+                "-af",
+                "silenceremove=start_periods=1:start_duration=0.1:start_threshold=-42dB:detection=peak,loudnorm=I=-14:TP=-1.5:LRA=11",
+                "-ar",
+                "44100",
+                "-ac",
+                "2",
+                raw_clip_wav,
+            ],
+            check=True,
+        )
+        extracted_dur = get_video_duration(raw_clip_wav)
+        if extracted_dur >= 12:
+            os.replace(raw_clip_wav, out_audio_wav)
+            return float(extracted_dur)
+
+    # Fallback TTS if source segment was silent or had too little speech
+    vo_mp3 = "fallback_vo.mp3"
+    asyncio.run(generate_voiceover(fallback_script, vo_mp3))
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-y",
+            "-i",
+            vo_mp3,
+            "-af",
+            "loudnorm=I=-14:TP=-1.5:LRA=11",
+            "-ar",
+            "44100",
+            "-ac",
+            "2",
+            out_audio_wav,
+        ],
+        check=True,
+    )
+    return float(min(duration_sec, get_video_duration(out_audio_wav)))
+
+
+def format_ass_time(seconds: float) -> str:
+    sec = max(0.0, float(seconds))
+    hrs = int(sec // 3600)
+    mins = int((sec % 3600) // 60)
+    secs = sec % 60
+    return f"{hrs}:{mins:02d}:{secs:05.2f}"
+
+
+def generate_word_by_word_ass(audio_wav: str, clip_duration: float, ass_path: str) -> None:
+    """
+    Transcribes the final clip audio with Gemini into tight 2-3 word timestamped chunks
+    and writes a stylized .ass subtitle file for burned-in dynamic captions.
+    """
+    client = genai.Client(api_key=GEMINI_API_KEY, http_options={"timeout": 90_000})
+
+    transcribe_mp3 = "clip_transcribe.mp3"
+    subprocess.run(
+        ["ffmpeg", "-y", "-i", audio_wav, "-ac", "1", "-ar", "16000", "-b:a", "32k", transcribe_mp3],
+        check=True,
+    )
+
+    uploaded = client.files.upload(file=transcribe_mp3)
+    deadline = time.time() + 60
+    while uploaded.state.name == "PROCESSING":
+        if time.time() > deadline:
+            raise TimeoutError("Timed out uploading clip audio for caption alignment.")
+        time.sleep(1.5)
+        uploaded = client.files.get(name=uploaded.name)
+
+    caption_prompt = f"""
+Transcribe this {clip_duration:.1f}-second audio clip into rapid, high-retention short-form subtitle cues.
+Rules:
+- Break every sentence into short, punchy 2 to 3 word chunks (maximum 22 characters per chunk).
+- Provide accurate `start` and `end` timestamps in seconds (between 0.0 and {clip_duration:.1f}) matching when the words are spoken.
+- Ensure cues do not overlap (`next.start >= prev.end`).
+- Uppercase all text for maximum visual punch.
+
+Return ONLY valid JSON:
+{{
+  "cues": [
+    {{"start": 0.0, "end": 0.8, "text": "WHY 90 PERCENT"}},
+    {{"start": 0.8, "end": 1.6, "text": "OF TRADERS FAIL"}}
+  ]
+}}
+"""
+    res = call_gemini_with_retry(client, [uploaded], caption_prompt)
+    cues = res.get("cues") or []
+
+    ass_header = """[Script Info]
+ScriptType: v4.00+
+PlayResX: 1080
+PlayResY: 1920
+WrapStyle: 2
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: PopCaption,DejaVu Sans,76,&H0000FFFF,&H00FFFFFF,&H00000000,&H80000000,-1,0,0,0,100,100,1,0,1,6,3,2,60,60,470,1
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+"""
+    lines = [ass_header]
+    last_end = 0.0
+
+    for idx, cue in enumerate(cues):
+        raw_txt = str(cue.get("text", "")).strip().upper()
+        clean_txt = re.sub(r"[{}\\]", "", raw_txt)
+        if not clean_txt:
+            continue
+
+        start_t = max(last_end, float(cue.get("start", last_end)))
+        end_t = max(start_t + 0.25, min(clip_duration, float(cue.get("end", start_t + 0.6))))
+        if start_t >= clip_duration:
+            break
+        last_end = end_t
+
+        # Alternate bright yellow (&H0000FFFF) and crisp white (&H00FFFFFF) for eye-catching contrast
+        color_tag = r"{\c&H0000FFFF&}" if idx % 2 == 0 else r"{\c&H00FFFFFF&}"
+        lines.append(
+            f"Dialogue: 0,{format_ass_time(start_t)},{format_ass_time(end_t)},PopCaption,,0,0,0,,{color_tag}{clean_txt}\n"
+        )
+
+    with open(ass_path, "w", encoding="utf-8") as f:
+        f.writelines(lines)
 
 
 def render_vertical_clip(
@@ -291,22 +446,25 @@ def render_vertical_clip(
     duration_sec: int,
     top_hook: str,
     overlay_tag: str,
-    vo_mp3: str,
+    audio_wav: str,
+    ass_path: str,
     final_mp4: str,
 ) -> None:
     safe_hook = re.sub(r"[:'\"\\]", "", top_hook).strip().upper() or "FINANCE & TRADING SECRETS"
     safe_tag = re.sub(r"[:'\"\\]", "", overlay_tag).strip() or "@capitaldecoded13"
 
+    # Tighter 9:16 crop: trims outer 20% horizontal edges and scales foreground to 1080x1350 (70% screen fill)
     filter_complex = (
         "[0:v]scale=270:480:force_original_aspect_ratio=increase,"
-        "crop=270:480,boxblur=6:2,scale=1080:1920,eq=brightness=-0.18[bg];"
-        "[0:v]scale=1080:-2[fg];"
+        "crop=270:480,boxblur=8:2,scale=1080:1920,eq=brightness=-0.24[bg];"
+        "[0:v]crop=trunc(iw*0.80/2)*2:ih,scale=1080:1350:force_original_aspect_ratio=increase,"
+        "crop=1080:1350[fg];"
         "[bg][fg]overlay=(W-w)/2:(H-h)/2,"
-        f"drawtext=text='{safe_hook}':fontcolor=white:fontsize=50:"
-        "box=1:boxcolor=black@0.80:boxborderw=18:x=(w-text_w)/2:y=360,"
-        f"drawtext=text='{safe_tag}':fontcolor=white:fontsize=32:"
-        "box=1:boxcolor=black@0.65:boxborderw=12:x=(w-text_w)/2:y=1330[v];"
-        "[1:a]apad[a]"
+        f"drawtext=text='{safe_hook}':fontcolor=white:fontsize=52:"
+        "box=1:boxcolor=black@0.85:boxborderw=20:x=(w-text_w)/2:y=230,"
+        f"drawtext=text='{safe_tag}':fontcolor=white:fontsize=30:"
+        "box=1:boxcolor=black@0.65:boxborderw=10:x=(w-text_w)/2:y=1545,"
+        f"ass={ass_path}[v]"
     )
 
     ff_cmd = [
@@ -319,13 +477,13 @@ def render_vertical_clip(
         "-i",
         source_path,
         "-i",
-        vo_mp3,
+        audio_wav,
         "-filter_complex",
         filter_complex,
         "-map",
         "[v]",
         "-map",
-        "[a]",
+        "1:a",
         "-t",
         str(duration_sec),
         "-r",
@@ -341,7 +499,7 @@ def render_vertical_clip(
         "-preset",
         "ultrafast",
         "-crf",
-        "23",
+        "22",
         "-c:a",
         "aac",
         "-ar",
@@ -439,10 +597,10 @@ def get_buffer_channel_services(headers: dict) -> dict:
             json={"query": query},
             timeout=20,
         )
-        orgs = resp.json().get("data", {}).get("account", {}).get("organizations", [])
+        orgs = ((resp.json().get("data") or {}).get("account") or {}).get("organizations") or []
         mapping = {}
         for org in orgs:
-            for ch in org.get("channels", []):
+            for ch in org.get("channels") or []:
                 mapping[ch["id"]] = str(ch.get("service", "")).lower()
         return mapping
     except Exception:
@@ -522,7 +680,7 @@ def publish_to_buffer(public_video_url: str, title: str, caption: str, niche: st
                 timeout=30,
             )
             data = resp.json()
-            create_res = data.get("data", {}).get("createPost", {})
+            create_res = (data.get("data") or {}).get("createPost") or {}
 
             if (
                 "post" not in create_res
@@ -542,7 +700,7 @@ def publish_to_buffer(public_video_url: str, title: str, caption: str, niche: st
                     timeout=30,
                 )
                 data = resp.json()
-                create_res = data.get("data", {}).get("createPost", {})
+                create_res = (data.get("data") or {}).get("createPost") or {}
 
             if "post" in create_res:
                 results.append(f"{ch_id} ({service or 'channel'}): Queued (Post ID {create_res['post']['id']})")
@@ -564,18 +722,33 @@ def main() -> None:
     plan = analyze_video_with_gemini(source_path, total_duration, CAMPAIGN_NOTES)
     niche = plan.get("detected_niche", "Finance & Wealth")
     title = plan.get("title", "Finance & Trading Breakdown #Shorts")
-    print(f"Detected Niche: {niche} | Clip: {plan['start_sec']}s for {plan['duration_sec']}s")
+    has_speech = bool(plan.get("has_speech", True))
+    print(
+        f"Detected Niche: {niche} | Clip: {plan['start_sec']}s for {plan['duration_sec']}s | Native Speech: {has_speech}"
+    )
 
-    vo_file = "voiceover.mp3"
+    clip_audio_wav = "final_audio.wav"
+    ass_subtitles = "captions.ass"
     final_file = "final_short.mp4"
-    asyncio.run(generate_voiceover(plan["voiceover_script"], vo_file))
-    render_vertical_clip(
+
+    actual_dur = prepare_clip_audio(
         source_path,
         plan["start_sec"],
         plan["duration_sec"],
+        has_speech,
+        plan.get("fallback_voiceover", "Here is the trading rule 90 percent of traders miss."),
+        clip_audio_wav,
+    )
+    generate_word_by_word_ass(clip_audio_wav, actual_dur, ass_subtitles)
+
+    render_vertical_clip(
+        source_path,
+        plan["start_sec"],
+        int(max(12, round(actual_dur))),
         plan.get("top_hook", "FINANCE & TRADING SECRETS"),
         plan.get("overlay_tag", "@capitaldecoded13"),
-        vo_file,
+        clip_audio_wav,
+        ass_subtitles,
         final_file,
     )
 
@@ -585,11 +758,12 @@ def main() -> None:
     save_used_item(tracking_key)
 
     send_telegram_alert(
-        f"🎬 Clip Queued in Buffer!\n\n"
+        f"🎬 High-Retention Clip Queued in Buffer!\n\n"
         f"📂 Source: {tracking_key}\n"
         f"📊 Niche: {niche}\n"
+        f"🎙️ Audio: {'Original Speaker' if has_speech else 'AI Narration'}\n"
         f"📝 Title: {title}\n"
-        f"⏳ You will receive the live TikTok link here once Buffer publishes it."
+        f"⏳ Live post link will arrive here automatically once Buffer publishes."
     )
 
     print(
