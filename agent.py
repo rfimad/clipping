@@ -151,7 +151,8 @@ def analyze_video_with_gemini(video_path: str, duration_sec: int, sponsor_notes:
     if not GEMINI_API_KEY:
         raise ValueError("GEMINI_API_KEY secret is missing in GitHub Repository Secrets.")
 
-    client = genai.Client(api_key=GEMINI_API_KEY, http_options={"timeout": 60})
+    # Timeout in google-genai HttpOptions is in MILLISECONDS (90_000 = 90 seconds)
+    client = genai.Client(api_key=GEMINI_API_KEY, http_options={"timeout": 90_000})
 
     # Cap sample audio at 720s (12 min) & 24kbps (~2MB) for fast upload & instant Gemini processing
     analyze_window = min(duration_sec, 720)
@@ -177,7 +178,7 @@ def analyze_video_with_gemini(video_path: str, duration_sec: int, sponsor_notes:
     )
 
     uploaded = client.files.upload(file=sample_audio)
-    upload_deadline = time.time() + 60
+    upload_deadline = time.time() + 90
     while uploaded.state.name == "PROCESSING":
         if time.time() > upload_deadline:
             raise TimeoutError("Timed out waiting for Gemini File API processing.")
@@ -274,7 +275,6 @@ def render_vertical_clip(
     safe_hook = re.sub(r"[:'\"\\]", "", top_hook).strip().upper() or "FINANCE & TRADING SECRETS"
     safe_tag = re.sub(r"[:'\"\\]", "", overlay_tag).strip() or "@capitaldecoded13"
 
-    # Downscale background before blurring for 8x faster CPU rendering on GitHub Actions
     filter_complex = (
         "[0:v]scale=270:480:force_original_aspect_ratio=increase,"
         "crop=270:480,boxblur=6:2,scale=1080:1920,eq=brightness=-0.18[bg];"
