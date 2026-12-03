@@ -2,6 +2,7 @@ import os
 import requests
 
 BUFFER_API_KEY = os.environ.get("BUFFER_API_KEY", "").strip()
+BUFFER_CHANNEL_IDS = os.environ.get("BUFFER_CHANNEL_IDS", "").strip()
 TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
 TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
 TIKTOK_HANDLE = os.environ.get("TIKTOK_HANDLE", "capitaldecoded13").strip().lstrip("@")
@@ -57,9 +58,10 @@ def buffer_graphql(headers: dict, query: str, variables: dict | None = None) -> 
 
 
 def main() -> None:
-    if not (BUFFER_API_KEY and TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID):
-        raise ValueError("Missing BUFFER_API_KEY, TELEGRAM_BOT_TOKEN, or TELEGRAM_CHAT_ID.")
+    if not (BUFFER_API_KEY and BUFFER_CHANNEL_IDS and TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID):
+        raise ValueError("Missing BUFFER_API_KEY, BUFFER_CHANNEL_IDS, TELEGRAM_BOT_TOKEN, or TELEGRAM_CHAT_ID.")
 
+    channel_ids = [c.strip() for c in BUFFER_CHANNEL_IDS.split(",") if c.strip()]
     first_run = not os.path.exists(NOTIFIED_FILE)
     notified = load_notified()
 
@@ -68,36 +70,24 @@ def main() -> None:
         "Content-Type": "application/json",
     }
 
+    # Query only organization IDs (avoids FORBIDDEN on nested channels field)
     org_query = """
-    query GetOrgsAndChannels {
+    query GetOrgIds {
       account {
         organizations {
           id
-          channels {
-            id
-            service
-            displayName
-          }
         }
       }
     }
     """
     org_data = buffer_graphql(headers, org_query)
     orgs = ((org_data.get("account") or {}).get("organizations")) or []
-    print(f"Found {len(orgs)} Buffer organization(s).")
+    print(f"Found {len(orgs)} Buffer organization(s). Checking {len(channel_ids)} channel(s)...")
 
     for org in orgs:
         org_id = org.get("id")
-        channels = org.get("channels") or []
-        if not org_id or not channels:
+        if not org_id:
             continue
-
-        channel_map = {
-            ch["id"]: str(ch.get("service", "")).lower()
-            for ch in channels
-            if ch.get("id")
-        }
-        channel_ids = list(channel_map.keys())
 
         posts_query = """
         query GetSentPosts($orgId: OrganizationId!, $channelIds: [ChannelId!]) {
@@ -140,19 +130,17 @@ def main() -> None:
             if first_run:
                 continue
 
-            service = channel_map.get(node.get("channelId", ""), "social").upper()
-            fallback_url = f"https://www.tiktok.com/@{TIKTOK_HANDLE}" if service == "TIKTOK" else ""
-            live_url = node.get("externalLink") or fallback_url or "(Check Buffer Sent tab for direct URL)"
+            live_url = node.get("externalLink") or f"https://www.tiktok.com/@{TIKTOK_HANDLE}"
             caption_preview = (node.get("text") or "").strip()[:140]
 
             msg = (
-                f"✅ Published on {service}!\n\n"
+                f"✅ New Video Published!\n\n"
                 f"🔗 Post Link: {live_url}\n"
                 f"📝 Caption: {caption_preview}...\n\n"
                 f"Ready to submit on Whop Content Rewards."
             )
             send_telegram(msg)
-            print(f"Sent Telegram alert for {service} post {post_id}: {live_url}")
+            print(f"Sent Telegram alert for post {post_id}: {live_url}")
 
     if first_run:
         print("Initialized notified_posts.txt with existing sent posts.")
