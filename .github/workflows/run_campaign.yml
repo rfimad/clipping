@@ -1,17 +1,18 @@
 name: CapitalDecoded Global Finance Clipper
 
 on:
+  schedule:
+    - cron: "15 12,15,18,21 * * *"
   workflow_dispatch:
     inputs:
       video_url:
-        description: "Paste ANY Google Drive Video or Folder URL"
-        required: true
-        type: string
-      campaign_notes:
-        description: "Optional: Sponsor promo code/tag (leave blank for pure organic finance niche monetization)"
+        description: "Optional override: Google Drive file or folder link (leave empty to use DEFAULT_VIDEO_URL secret)"
         required: false
         default: ""
-        type: string
+      campaign_notes:
+        description: "Optional override: Sponsor instructions / promo code"
+        required: false
+        default: ""
 
 permissions:
   contents: write
@@ -19,7 +20,7 @@ permissions:
 jobs:
   auto-clip-and-publish:
     runs-on: ubuntu-latest
-
+    timeout-minutes: 8
     steps:
       - name: Checkout Repository
         uses: actions/checkout@v4
@@ -31,17 +32,22 @@ jobs:
 
       - name: Install FFmpeg & Python Packages
         run: |
-          sudo apt-get update && sudo apt-get install -y ffmpeg
-          pip install --upgrade gdown edge-tts google-genai requests
+          sudo apt-get update -y
+          sudo apt-get install -y ffmpeg
+          pip install --upgrade google-genai edge-tts gdown requests
 
       - name: Process Drive Video & Publish to Buffer
         env:
           VIDEO_URL: ${{ github.event.inputs.video_url }}
           CAMPAIGN_NOTES: ${{ github.event.inputs.campaign_notes }}
+          DEFAULT_VIDEO_URL: ${{ secrets.DEFAULT_VIDEO_URL }}
+          DEFAULT_CAMPAIGN_NOTES: ${{ secrets.DEFAULT_CAMPAIGN_NOTES }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           BUFFER_API_KEY: ${{ secrets.BUFFER_API_KEY }}
           BUFFER_CHANNEL_IDS: ${{ secrets.BUFFER_CHANNEL_IDS }}
           BUFFER_WEBHOOK_URL: ${{ secrets.BUFFER_WEBHOOK_URL }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: python agent.py
 
@@ -49,5 +55,6 @@ jobs:
         run: |
           git config --local user.email "action@github.com"
           git config --local user.name "GitHub Action"
+          touch used_videos.txt
           git add used_videos.txt
-          git diff --quiet && git diff --staged --quiet || (git commit -m "Log processed Drive clip" && git push)
+          git diff --quiet && git diff --staged --quiet || (git commit -m "Log processed Drive video" && git push)
