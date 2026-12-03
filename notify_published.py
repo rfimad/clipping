@@ -35,6 +35,27 @@ def send_telegram(message: str) -> None:
     resp.raise_for_status()
 
 
+def buffer_graphql(headers: dict, query: str, variables: dict | None = None) -> dict:
+    payload = {"query": query}
+    if variables:
+        payload["variables"] = variables
+
+    resp = requests.post(
+        "https://api.buffer.com",
+        headers=headers,
+        json=payload,
+        timeout=20,
+    )
+    if not resp.ok:
+        raise RuntimeError(f"Buffer HTTP {resp.status_code}: {resp.text[:400]}")
+
+    body = resp.json()
+    if body.get("errors"):
+        raise RuntimeError(f"Buffer GraphQL errors: {body['errors']}")
+
+    return body.get("data") or {}
+
+
 def main() -> None:
     if not (BUFFER_API_KEY and TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID):
         raise ValueError("Missing BUFFER_API_KEY, TELEGRAM_BOT_TOKEN, or TELEGRAM_CHAT_ID.")
@@ -61,22 +82,21 @@ def main() -> None:
       }
     }
     """
-    org_resp = requests.post(
-        "https://api.buffer.com",
-        headers=headers,
-        json={"query": org_query},
-        timeout=20,
-    ).json()
-
-    orgs = org_resp.get("data", {}).get("account", {}).get("organizations", [])
+    org_data = buffer_graphql(headers, org_query)
+    orgs = ((org_data.get("account") or {}).get("organizations")) or []
+    print(f"Found {len(orgs)} Buffer organization(s).")
 
     for org in orgs:
-        org_id = org["id"]
-        channels = org.get("channels", [])
-        if not channels:
+        org_id = org.get("id")
+        channels = org.get("channels") or []
+        if not org_id or not channels:
             continue
 
-        channel_map = {ch["id"]: str(ch.get("service", "")).lower() for ch in channels}
+        channel_map = {
+            ch["id"]: str(ch.get("service", "")).lower()
+            for ch in channels
+            if ch.get("id")
+        }
         channel_ids = list(channel_map.keys())
 
         posts_query = """
@@ -100,19 +120,16 @@ def main() -> None:
           }
         }
         """
-        posts_resp = requests.post(
-            "https://api.buffer.com",
-            headers=headers,
-            json={
-                "query": posts_query,
-                "variables": {"orgId": org_id, "channelIds": channel_ids},
-            },
-            timeout=20,
-        ).json()
+        posts_data = buffer_graphql(
+            headers,
+            posts_query,
+            {"orgId": org_id, "channelIds": channel_ids},
+        )
+        edges = ((posts_data.get("posts") or {}).get("edges")) or []
+        print(f"Org {org_id}: retrieved {len(edges)} sent post(s).")
 
-        edges = posts_resp.get("data", {}).get("posts", {}).get("edges", [])
         for edge in reversed(edges):
-            node = edge.get("node", {})
+            node = (edge or {}).get("node") or {}
             post_id = node.get("id")
             if not post_id or post_id in notified:
                 continue
