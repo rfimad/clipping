@@ -33,7 +33,7 @@ jobs:
       - name: Install FFmpeg & Python Packages
         run: |
           sudo apt-get update -y
-          sudo apt-get install -y ffmpeg
+          sudo apt-get install -y ffmpeg fonts-dejavu-core
           pip install --upgrade google-genai edge-tts gdown requests
 
       - name: Process Drive Video & Publish to Buffer
