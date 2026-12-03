@@ -151,22 +151,42 @@ def analyze_video_with_gemini(video_path: str, duration_sec: int, sponsor_notes:
     if not GEMINI_API_KEY:
         raise ValueError("GEMINI_API_KEY secret is missing in GitHub Repository Secrets.")
 
-    client = genai.Client(api_key=GEMINI_API_KEY)
+    client = genai.Client(api_key=GEMINI_API_KEY, http_options={"timeout": 60})
 
+    # Cap sample audio at 720s (12 min) & 24kbps (~2MB) for fast upload & instant Gemini processing
+    analyze_window = min(duration_sec, 720)
     sample_audio = "drive_audio.mp3"
     subprocess.run(
-        ["ffmpeg", "-y", "-i", video_path, "-vn", "-ac", "1", "-b:a", "48k", sample_audio],
+        [
+            "ffmpeg",
+            "-y",
+            "-t",
+            str(analyze_window),
+            "-i",
+            video_path,
+            "-vn",
+            "-ac",
+            "1",
+            "-ar",
+            "16000",
+            "-b:a",
+            "24k",
+            sample_audio,
+        ],
         check=True,
     )
 
     uploaded = client.files.upload(file=sample_audio)
+    upload_deadline = time.time() + 60
     while uploaded.state.name == "PROCESSING":
+        if time.time() > upload_deadline:
+            raise TimeoutError("Timed out waiting for Gemini File API processing.")
         time.sleep(2)
         uploaded = client.files.get(name=uploaded.name)
 
-    min_sec = min(25, duration_sec)
-    clip_len = min(32, max(min_sec, 28), duration_sec)
-    max_start = max(0, duration_sec - clip_len)
+    min_sec = min(25, analyze_window)
+    clip_len = min(32, max(min_sec, 28), analyze_window)
+    max_start = max(0, analyze_window - clip_len)
 
     if sponsor_notes:
         monetization_instructions = (
@@ -186,7 +206,7 @@ You are an elite viral short-form editor and scriptwriter for @capitaldecoded13 
 - Investing & Wealth (Stocks, Dividends, Real Estate, Macro Economics, Psychology of Money)
 - Business & Cashflow (Entrepreneurship, AI Automation, Side Hustles, High-Income Skills)
 
-Listen to this audio track (total duration {duration_sec}s):
+Listen to this audio track (total duration {analyze_window}s):
 1. Automatically detect the exact finance sub-niche discussed in the audio.
 2. Pick ONE highest-retention segment between {min_sec} and {clip_len} seconds (start_sec between 0 and {max_start}).
 3. Apply these monetization rules:
@@ -205,12 +225,11 @@ Return ONLY valid JSON with these exact keys:
 }}
 """
     candidate_models = [
-        "gemini-3.8-flash",
-        "gemini-3.6-flash",
-        "gemini-3.5-flash-lite",
-        "gemini-4-hydrogen",
+        "gemini-2.5-flash",
+        "gemini-2.5-flash-lite",
+        "gemini-2.0-flash",
     ]
-    backoff_seconds = [10, 20, 30, 45, 60, 60]
+    backoff_seconds = [4, 8, 12, 15]
     response = None
     last_err = None
 
@@ -234,7 +253,7 @@ Return ONLY valid JSON with these exact keys:
 
     data = json.loads(response.text)
     data["start_sec"] = max(0, min(max_start, int(data.get("start_sec", 0))))
-    data["duration_sec"] = max(min_sec, min(duration_sec, int(data.get("duration_sec", clip_len))))
+    data["duration_sec"] = max(min_sec, min(analyze_window, int(data.get("duration_sec", clip_len))))
     return data
 
 
@@ -255,9 +274,10 @@ def render_vertical_clip(
     safe_hook = re.sub(r"[:'\"\\]", "", top_hook).strip().upper() or "FINANCE & TRADING SECRETS"
     safe_tag = re.sub(r"[:'\"\\]", "", overlay_tag).strip() or "@capitaldecoded13"
 
+    # Downscale background before blurring for 8x faster CPU rendering on GitHub Actions
     filter_complex = (
-        "[0:v]scale=1080:1920:force_original_aspect_ratio=increase,"
-        "crop=1080:1920,boxblur=25:5,eq=brightness=-0.18[bg];"
+        "[0:v]scale=270:480:force_original_aspect_ratio=increase,"
+        "crop=270:480,boxblur=6:2,scale=1080:1920,eq=brightness=-0.18[bg];"
         "[0:v]scale=1080:-2[fg];"
         "[bg][fg]overlay=(W-w)/2:(H-h)/2,"
         f"drawtext=text='{safe_hook}':fontcolor=white:fontsize=50:"
@@ -297,9 +317,9 @@ def render_vertical_clip(
         "-pix_fmt",
         "yuv420p",
         "-preset",
-        "veryfast",
+        "ultrafast",
         "-crf",
-        "22",
+        "23",
         "-c:a",
         "aac",
         "-ar",
@@ -372,7 +392,7 @@ def host_temp_public_video(video_path: str) -> str:
     if not download_url:
         raise RuntimeError(f"GitHub Release upload did not return browser_download_url: {up_resp.text}")
 
-    time.sleep(3)
+    time.sleep(2)
     print(f"Hosted direct MP4 via GitHub Release CDN: {download_url}")
     return download_url
 
