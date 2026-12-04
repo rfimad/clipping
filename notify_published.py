@@ -1,4 +1,5 @@
 import os
+import re
 import requests
 
 BUFFER_API_KEY = os.environ.get("BUFFER_API_KEY", "").strip()
@@ -36,6 +37,38 @@ def send_telegram(message: str) -> None:
     resp.raise_for_status()
 
 
+def resolve_latest_tiktok_video_url(handle: str) -> str:
+    """
+    Fetches the public TikTok profile page from GitHub's US runner and extracts
+    the newest direct /video/<id> URL so you never have to open TikTok manually.
+    """
+    profile_url = f"https://www.tiktok.com/@{handle}"
+    headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+        ),
+        "Accept-Language": "en-US,en;q=0.9",
+    }
+    try:
+        resp = requests.get(profile_url, headers=headers, timeout=20)
+        if resp.ok:
+            # Extract all 19-digit TikTok video IDs associated with this handle
+            pattern = rf"/@{re.escape(handle)}/video/(\d{{15,22}})"
+            matches = re.findall(pattern, resp.text)
+            if not matches:
+                # Fallback JSON item ID extraction from embedded SSR state
+                matches = re.findall(r'"id":"(\d{18,22})"', resp.text)
+            if matches:
+                # TikTok snowflake IDs increase chronologically; max() gives the newest post
+                latest_id = max(matches, key=lambda x: int(x))
+                return f"https://www.tiktok.com/@{handle}/video/{latest_id}"
+    except Exception as e:
+        print(f"TikTok direct URL lookup warning: {e}")
+
+    return profile_url
+
+
 def buffer_graphql(headers: dict, query: str, variables: dict | None = None) -> dict:
     payload = {"query": query}
     if variables:
@@ -70,7 +103,6 @@ def main() -> None:
         "Content-Type": "application/json",
     }
 
-    # Query only organization IDs (avoids FORBIDDEN on nested channels field)
     org_query = """
     query GetOrgIds {
       account {
@@ -82,7 +114,6 @@ def main() -> None:
     """
     org_data = buffer_graphql(headers, org_query)
     orgs = ((org_data.get("account") or {}).get("organizations")) or []
-    print(f"Found {len(orgs)} Buffer organization(s). Checking {len(channel_ids)} channel(s)...")
 
     for org in orgs:
         org_id = org.get("id")
@@ -116,7 +147,6 @@ def main() -> None:
             {"orgId": org_id, "channelIds": channel_ids},
         )
         edges = ((posts_data.get("posts") or {}).get("edges")) or []
-        print(f"Org {org_id}: retrieved {len(edges)} sent post(s).")
 
         for edge in reversed(edges):
             node = (edge or {}).get("node") or {}
@@ -130,14 +160,20 @@ def main() -> None:
             if first_run:
                 continue
 
-            live_url = node.get("externalLink") or f"https://www.tiktok.com/@{TIKTOK_HANDLE}"
-            caption_preview = (node.get("text") or "").strip()[:140]
+            ext_link = (node.get("externalLink") or "").strip()
+            if ext_link and "/video/" in ext_link:
+                live_url = ext_link
+            elif "youtu" in ext_link:
+                live_url = ext_link
+            else:
+                live_url = resolve_latest_tiktok_video_url(TIKTOK_HANDLE)
 
+            caption_preview = (node.get("text") or "").strip()[:140]
             msg = (
                 f"✅ New Video Published!\n\n"
-                f"🔗 Post Link: {live_url}\n"
+                f"🔗 Direct Post Link:\n{live_url}\n\n"
                 f"📝 Caption: {caption_preview}...\n\n"
-                f"Ready to submit on Whop Content Rewards."
+                f"Copy the link above and submit on contentrewards.com."
             )
             send_telegram(msg)
             print(f"Sent Telegram alert for post {post_id}: {live_url}")
