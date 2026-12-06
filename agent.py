@@ -37,16 +37,45 @@ DRIVE_DIR = "drive_footage"
 VIDEO_EXTS = (".mp4", ".mov", ".mkv", ".webm", ".m4v")
 
 
-def load_used_items() -> set:
+def load_usage_history() -> dict[str, list[tuple[int, int]]]:
+    """
+    Parses used_videos.txt into a mapping of:
+      video_key -> list of (start_sec, end_sec) intervals already extracted.
+    Legacy entries without '|start-end' are treated as [(0, 999999)].
+    """
+    history: dict[str, list[tuple[int, int]]] = {}
     if not os.path.exists(USED_VIDEOS_FILE):
-        return set()
+        return history
+
     with open(USED_VIDEOS_FILE, "r", encoding="utf-8") as f:
-        return {line.strip() for line in f if line.strip()}
+        for raw_line in f:
+            line = raw_line.strip()
+            if not line:
+                continue
+            if "|" in line:
+                key, span = line.rsplit("|", 1)
+                match = re.match(r"^(\d+)-(\d+)$", span.strip())
+                if match:
+                    history.setdefault(key, []).append((int(match.group(1)), int(match.group(2))))
+                    continue
+            history.setdefault(line, []).append((0, 999999))
+    return history
 
 
-def save_used_item(item_key: str) -> None:
+def get_used_intervals(history: dict[str, list[tuple[int, int]]], tracking_key: str, fname: str) -> list[tuple[int, int]]:
+    return history.get(tracking_key, []) + history.get(fname, [])
+
+
+def save_used_segment(item_key: str, start_sec: int, end_sec: int, total_duration: int) -> None:
+    """
+    Logs the exact clipped interval so videos > 2 min (120s) can be reused
+    for non-overlapping segments, while short videos (<= 120s) are retired after 1 clip.
+    """
     with open(USED_VIDEOS_FILE, "a", encoding="utf-8") as f:
-        f.write(f"{item_key}\n")
+        if total_duration > 120:
+            f.write(f"{item_key}|{start_sec}-{end_sec}\n")
+        else:
+            f.write(f"{item_key}\n")
 
 
 def extract_drive_id(url: str) -> str:
@@ -71,7 +100,38 @@ def send_telegram_alert(message: str) -> None:
         print(f"Telegram alert warning: {e}")
 
 
-def download_from_google_drive(drive_url: str, used_items: set) -> tuple[str, str]:
+def get_video_duration(video_path: str) -> int:
+    cmd = [
+        "ffprobe",
+        "-v",
+        "error",
+        "-show_entries",
+        "format=duration",
+        "-of",
+        "default=noprint_wrappers=1:nokey=1",
+        video_path,
+    ]
+    res = subprocess.run(cmd, capture_output=True, text=True, check=True)
+    return max(10, int(float(res.stdout.strip())))
+
+
+def is_video_exhausted(intervals: list[tuple[int, int]], duration_sec: int) -> bool:
+    if not intervals:
+        return False
+    # Legacy full-file lock
+    if any(end >= 999999 for _, end in intervals):
+        return True
+    # Short videos (<= 2 min) are used only once
+    if duration_sec <= 120:
+        return len(intervals) >= 1
+    # Multi-minute videos (> 2 min) allow up to 1 clip per ~45s of video length (max 15 clips)
+    max_clips = min(15, max(2, duration_sec // 45))
+    return len(intervals) >= max_clips
+
+
+def download_from_google_drive(
+    drive_url: str, history: dict[str, list[tuple[int, int]]]
+) -> tuple[str, str, int, list[tuple[int, int]]]:
     if not drive_url:
         raise ValueError(
             "VIDEO_URL and DEFAULT_VIDEO_URL are both empty. Add DEFAULT_VIDEO_URL in GitHub Secrets."
@@ -95,6 +155,7 @@ def download_from_google_drive(drive_url: str, used_items: set) -> tuple[str, st
 
         if folder_entries:
             print(f"Discovered {len(folder_entries)} total items in Drive folder tree.")
+            candidates = []
             for item in folder_entries:
                 file_id = getattr(item, "id", None)
                 rel_path = getattr(item, "path", "") or ""
@@ -103,21 +164,35 @@ def download_from_google_drive(drive_url: str, used_items: set) -> tuple[str, st
                     continue
 
                 tracking_key = f"{drive_id}:{fname}" if drive_id else fname
-                if tracking_key not in used_items and fname not in used_items:
-                    out_path = os.path.join(DRIVE_DIR, fname)
-                    file_url = f"https://drive.google.com/uc?id={file_id}"
-                    print(f"Downloading single unused video: {rel_path}")
-                    try:
-                        gdown.download(url=file_url, output=out_path, quiet=False)
-                        if os.path.exists(out_path) and os.path.getsize(out_path) > 10_000:
-                            return out_path, tracking_key
-                    except Exception as e:
-                        print(f"Skipping {fname} (Google Drive rate limit or access block: {e})")
-                    if os.path.exists(out_path):
-                        os.remove(out_path)
+                intervals = get_used_intervals(history, tracking_key, fname)
+                if any(end >= 999999 for _, end in intervals):
+                    continue
+
+                # Sort order: 0-clip videos first, then videos with fewest extracted clips
+                candidates.append((len(intervals), file_id, rel_path, fname, tracking_key, intervals))
+
+            candidates.sort(key=lambda x: x[0])
+
+            for clip_count, file_id, rel_path, fname, tracking_key, intervals in candidates:
+                out_path = os.path.join(DRIVE_DIR, fname)
+                file_url = f"https://drive.google.com/uc?id={file_id}"
+                print(f"Checking Drive video ({clip_count} prior clips): {rel_path}")
+                try:
+                    gdown.download(url=file_url, output=out_path, quiet=False)
+                    if os.path.exists(out_path) and os.path.getsize(out_path) > 10_000:
+                        dur = get_video_duration(out_path)
+                        if is_video_exhausted(intervals, dur):
+                            print(f"Skipping {fname}: reached max clips for {dur}s duration.")
+                            os.remove(out_path)
+                            continue
+                        return out_path, tracking_key, dur, intervals
+                except Exception as e:
+                    print(f"Skipping {fname} (Google Drive rate limit or access block: {e})")
+                if os.path.exists(out_path):
+                    os.remove(out_path)
 
             raise RuntimeError(
-                "All unused videos in your Google Drive queue folder are either processed or rate-limited. "
+                "All videos in your Google Drive queue folder have reached their clip limit or are rate-limited. "
                 "Copy new videos into your Drive queue folder."
             )
 
@@ -149,26 +224,13 @@ def download_from_google_drive(drive_url: str, used_items: set) -> tuple[str, st
     for path in files:
         fname = os.path.basename(path)
         tracking_key = f"{drive_id}:{fname}" if ("/folders/" in drive_url and drive_id) else fname
-        if tracking_key not in used_items and fname not in used_items:
-            return path, tracking_key
+        intervals = get_used_intervals(history, tracking_key, fname)
+        dur = get_video_duration(path)
+        if not is_video_exhausted(intervals, dur):
+            return path, tracking_key, dur, intervals
 
-    print("All available videos in folder were previously used; cycling back to first available video.")
-    return files[0], os.path.basename(files[0])
-
-
-def get_video_duration(video_path: str) -> int:
-    cmd = [
-        "ffprobe",
-        "-v",
-        "error",
-        "-show_entries",
-        "format=duration",
-        "-of",
-        "default=noprint_wrappers=1:nokey=1",
-        video_path,
-    ]
-    res = subprocess.run(cmd, capture_output=True, text=True, check=True)
-    return max(10, int(float(res.stdout.strip())))
+    first_dur = get_video_duration(files[0])
+    return files[0], os.path.basename(files[0]), first_dur, []
 
 
 def call_gemini_with_retry(client: genai.Client, contents: list, prompt: str) -> dict:
@@ -202,13 +264,45 @@ def call_gemini_with_retry(client: genai.Client, contents: list, prompt: str) ->
     return json.loads(response.text)
 
 
-def analyze_video_with_gemini(video_path: str, duration_sec: int, sponsor_notes: str) -> dict:
+def find_non_overlapping_start(
+    proposed_start: int,
+    clip_len: int,
+    max_start: int,
+    used_intervals: list[tuple[int, int]],
+) -> int:
+    """
+    Ensures the chosen [start, start + clip_len] window does not overlap
+    any previously clipped interval (with a 10-second safety margin).
+    """
+    def overlaps(s: int) -> bool:
+        e = s + clip_len
+        for u_start, u_end in used_intervals:
+            if s < (u_end + 10) and e > max(0, u_start - 10):
+                return True
+        return False
+
+    if not overlaps(proposed_start):
+        return proposed_start
+
+    for candidate in range(0, max_start + 1, 5):
+        if not overlaps(candidate):
+            return candidate
+    return proposed_start
+
+
+def analyze_video_with_gemini(
+    video_path: str,
+    duration_sec: int,
+    sponsor_notes: str,
+    used_intervals: list[tuple[int, int]],
+) -> dict:
     if not GEMINI_API_KEY:
         raise ValueError("GEMINI_API_KEY secret is missing in GitHub Repository Secrets.")
 
     client = genai.Client(api_key=GEMINI_API_KEY, http_options={"timeout": 90_000})
 
-    analyze_window = min(duration_sec, 720)
+    # Analyze up to 25 minutes (1500s) so multi-minute videos yield many distinct clips
+    analyze_window = min(duration_sec, 1500)
     sample_audio = "drive_audio.mp3"
     subprocess.run(
         [
@@ -238,10 +332,18 @@ def analyze_video_with_gemini(video_path: str, duration_sec: int, sponsor_notes:
         time.sleep(2)
         uploaded = client.files.get(name=uploaded.name)
 
-    # Tighter 20-26s high-retention window to maximize TikTok completion & rewatch rate
-    min_sec = min(20, analyze_window)
-    clip_len = min(26, max(min_sec, 24), analyze_window)
+    min_sec = min(24, analyze_window)
+    clip_len = min(30, max(min_sec, 28), analyze_window)
     max_start = max(0, analyze_window - clip_len)
+
+    if used_intervals:
+        blocked_str = ", ".join(f"{s}s to {e}s" for s, e in used_intervals if e < 999999)
+        exclusion_rule = (
+            f"CRITICAL EXCLUSION RULE: These timestamp ranges were ALREADY extracted in earlier posts: [{blocked_str}]. "
+            "You MUST choose a completely DIFFERENT, non-overlapping segment from another part of the video!"
+        )
+    else:
+        exclusion_rule = "This is the first clip extracted from this video—pick the strongest viral hook anywhere in the audio."
 
     if sponsor_notes:
         monetization_instructions = (
@@ -263,9 +365,10 @@ You are an elite viral short-form editor for @capitaldecoded13 covering ALL fina
 
 Listen to this audio track (total duration {analyze_window}s):
 1. Automatically detect the exact finance sub-niche discussed in the audio.
-2. Pick ONE highest-retention spoken segment between {min_sec} and {clip_len} seconds (start_sec between 0 and {max_start}) that starts immediately on a strong hook, bold claim, or emotional turning point (never start on silence or slow greetings).
-3. Determine if the selected segment has clear spoken narration/dialogue (`has_speech`: true or false).
-4. Apply these monetization rules:
+2. {exclusion_rule}
+3. Pick ONE fresh, highest-retention spoken segment between {min_sec} and {clip_len} seconds (start_sec between 0 and {max_start}) that starts immediately on a strong hook, bold claim, or emotional turning point.
+4. Determine if the selected segment has clear spoken narration/dialogue (`has_speech`: true or false).
+5. Apply these monetization rules:
 {monetization_instructions}
 
 Return ONLY valid JSON with these exact keys:
@@ -282,8 +385,12 @@ Return ONLY valid JSON with these exact keys:
 }}
 """
     data = call_gemini_with_retry(client, [uploaded], prompt)
-    data["start_sec"] = max(0, min(max_start, int(data.get("start_sec", 0))))
-    data["duration_sec"] = max(min_sec, min(analyze_window, int(data.get("duration_sec", clip_len))))
+    chosen_dur = max(min_sec, min(analyze_window, int(data.get("duration_sec", clip_len))))
+    raw_start = max(0, min(max_start, int(data.get("start_sec", 0))))
+    safe_start = find_non_overlapping_start(raw_start, chosen_dur, max_start, used_intervals)
+
+    data["start_sec"] = safe_start
+    data["duration_sec"] = chosen_dur
     return data
 
 
@@ -300,10 +407,6 @@ def prepare_clip_audio(
     fallback_script: str,
     out_audio_wav: str,
 ) -> float:
-    """
-    Extracts and normalizes the original speaker's audio (with tight silence trimming),
-    or generates a fallback TTS track if the clip is silent. Returns actual output audio duration.
-    """
     if has_speech:
         raw_clip_wav = "raw_clip_audio.wav"
         subprocess.run(
@@ -332,7 +435,6 @@ def prepare_clip_audio(
             os.replace(raw_clip_wav, out_audio_wav)
             return float(extracted_dur)
 
-    # Fallback TTS if source segment was silent or had too little speech
     vo_mp3 = "fallback_vo.mp3"
     asyncio.run(generate_voiceover(fallback_script, vo_mp3))
     subprocess.run(
@@ -363,10 +465,6 @@ def format_ass_time(seconds: float) -> str:
 
 
 def generate_word_by_word_ass(audio_wav: str, clip_duration: float, ass_path: str) -> None:
-    """
-    Transcribes the final clip audio with Gemini into tight 2-3 word timestamped chunks
-    and writes a stylized .ass subtitle file for burned-in dynamic captions.
-    """
     client = genai.Client(api_key=GEMINI_API_KEY, http_options={"timeout": 90_000})
 
     transcribe_mp3 = "clip_transcribe.mp3"
@@ -430,7 +528,6 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
             break
         last_end = end_t
 
-        # Alternate bright yellow (&H0000FFFF) and crisp white (&H00FFFFFF) for eye-catching contrast
         color_tag = r"{\c&H0000FFFF&}" if idx % 2 == 0 else r"{\c&H00FFFFFF&}"
         lines.append(
             f"Dialogue: 0,{format_ass_time(start_t)},{format_ass_time(end_t)},PopCaption,,0,0,0,,{color_tag}{clean_txt}\n"
@@ -453,7 +550,6 @@ def render_vertical_clip(
     safe_hook = re.sub(r"[:'\"\\]", "", top_hook).strip().upper() or "FINANCE & TRADING SECRETS"
     safe_tag = re.sub(r"[:'\"\\]", "", overlay_tag).strip() or "@capitaldecoded13"
 
-    # Tighter 9:16 crop: trims outer 20% horizontal edges and scales foreground to 1080x1350 (70% screen fill)
     filter_complex = (
         "[0:v]scale=270:480:force_original_aspect_ratio=increase,"
         "crop=270:480,boxblur=8:2,scale=1080:1920,eq=brightness=-0.24[bg];"
@@ -550,7 +646,7 @@ def host_temp_public_video(video_path: str) -> str:
         key=lambda a: a.get("created_at", ""),
         reverse=True,
     )
-    for asset in existing_assets[10:]:
+    for asset in existing_assets[20:]:
         asset_id = asset.get("id")
         if asset_id:
             requests.delete(f"{api_base}/releases/assets/{asset_id}", headers=headers, timeout=20)
@@ -714,17 +810,22 @@ def publish_to_buffer(public_video_url: str, title: str, caption: str, niche: st
 
 
 def main() -> None:
-    used_items = load_used_items()
-    source_path, tracking_key = download_from_google_drive(VIDEO_URL, used_items)
-    total_duration = get_video_duration(source_path)
-    print(f"Downloaded from Google Drive: {tracking_key} ({total_duration}s)")
+    history = load_usage_history()
+    source_path, tracking_key, total_duration, used_intervals = download_from_google_drive(VIDEO_URL, history)
+    print(
+        f"Selected from Google Drive: {tracking_key} ({total_duration}s) | "
+        f"Prior clips extracted: {len(used_intervals)}"
+    )
 
-    plan = analyze_video_with_gemini(source_path, total_duration, CAMPAIGN_NOTES)
+    plan = analyze_video_with_gemini(source_path, total_duration, CAMPAIGN_NOTES, used_intervals)
     niche = plan.get("detected_niche", "Finance & Wealth")
     title = plan.get("title", "Finance & Trading Breakdown #Shorts")
     has_speech = bool(plan.get("has_speech", True))
+    start_sec = plan["start_sec"]
+    clip_dur = plan["duration_sec"]
     print(
-        f"Detected Niche: {niche} | Clip: {plan['start_sec']}s for {plan['duration_sec']}s | Native Speech: {has_speech}"
+        f"Detected Niche: {niche} | Fresh Segment: {start_sec}s-{start_sec + clip_dur}s ({clip_dur}s) | "
+        f"Native Speech: {has_speech}"
     )
 
     clip_audio_wav = "final_audio.wav"
@@ -733,18 +834,19 @@ def main() -> None:
 
     actual_dur = prepare_clip_audio(
         source_path,
-        plan["start_sec"],
-        plan["duration_sec"],
+        start_sec,
+        clip_dur,
         has_speech,
         plan.get("fallback_voiceover", "Here is the trading rule 90 percent of traders miss."),
         clip_audio_wav,
     )
     generate_word_by_word_ass(clip_audio_wav, actual_dur, ass_subtitles)
 
+    final_dur_int = int(max(12, round(actual_dur)))
     render_vertical_clip(
         source_path,
-        plan["start_sec"],
-        int(max(12, round(actual_dur))),
+        start_sec,
+        final_dur_int,
         plan.get("top_hook", "FINANCE & TRADING SECRETS"),
         plan.get("overlay_tag", "@capitaldecoded13"),
         clip_audio_wav,
@@ -755,11 +857,11 @@ def main() -> None:
     public_clip_url = host_temp_public_video(final_file)
     buffer_status = publish_to_buffer(public_clip_url, title, plan["caption"], niche)
 
-    save_used_item(tracking_key)
+    save_used_segment(tracking_key, start_sec, start_sec + final_dur_int, total_duration)
 
     send_telegram_alert(
         f"🎬 High-Retention Clip Queued in Buffer!\n\n"
-        f"📂 Source: {tracking_key}\n"
+        f"📂 Source: {tracking_key} ({start_sec}s–{start_sec + final_dur_int}s)\n"
         f"📊 Niche: {niche}\n"
         f"🎙️ Audio: {'Original Speaker' if has_speech else 'AI Narration'}\n"
         f"📝 Title: {title}\n"
@@ -769,7 +871,7 @@ def main() -> None:
     print(
         f"\n=== RUN COMPLETE ===\n"
         f"Detected Niche: {niche}\n"
-        f"Drive Item: {tracking_key}\n"
+        f"Drive Item: {tracking_key} ({start_sec}s-{start_sec + final_dur_int}s)\n"
         f"Title: {title}\n"
         f"Temp Video URL: {public_clip_url}\n"
         f"Buffer Status: {buffer_status}\n"
