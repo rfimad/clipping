@@ -2,7 +2,7 @@ name: CapitalDecoded Global Finance Clipper
 
 on:
   schedule:
-    - cron: "37 14,17,20,22 * * *"
+    - cron: "0 5 * * *"
   workflow_dispatch:
     inputs:
       video_url:
@@ -13,6 +13,10 @@ on:
         description: "Optional override: Sponsor instructions / promo code"
         required: false
         default: ""
+      clips_per_run:
+        description: "Number of clips to batch-generate and queue in Buffer"
+        required: false
+        default: "4"
 
 permissions:
   contents: write
@@ -20,7 +24,7 @@ permissions:
 jobs:
   auto-clip-and-publish:
     runs-on: ubuntu-latest
-    timeout-minutes: 8
+    timeout-minutes: 15
     steps:
       - name: Checkout Repository
         uses: actions/checkout@v4
@@ -40,6 +44,7 @@ jobs:
         env:
           VIDEO_URL: ${{ github.event.inputs.video_url }}
           CAMPAIGN_NOTES: ${{ github.event.inputs.campaign_notes }}
+          CLIPS_PER_RUN: ${{ github.event.inputs.clips_per_run }}
           DEFAULT_VIDEO_URL: ${{ secrets.DEFAULT_VIDEO_URL }}
           DEFAULT_CAMPAIGN_NOTES: ${{ secrets.DEFAULT_CAMPAIGN_NOTES }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
@@ -57,4 +62,4 @@ jobs:
           git config --local user.name "GitHub Action"
           touch used_videos.txt
           git add used_videos.txt
-          git diff --quiet && git diff --staged --quiet || (git commit -m "Log processed Drive video" && git push)
+          git diff --quiet && git diff --staged --quiet || (git commit -m "Log processed Drive video batch" && git push)
