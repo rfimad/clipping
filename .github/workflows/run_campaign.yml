@@ -34,12 +34,20 @@ jobs:
         with:
           python-version: "3.11"
 
-      - name: Verify FFmpeg & Install Python Packages
+      - name: Install Fast Static FFmpeg/FFprobe & Python Packages
         run: |
-          ffmpeg -version | head -n 1
+          if ! command -v ffprobe >/dev/null 2>&1; then
+            curl -sL https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-linux64-gpl.tar.xz -o /tmp/ffmpeg.tar.xz
+            tar -xJf /tmp/ffmpeg.tar.xz -C /tmp --strip-components=2 --wildcards "*/bin/ffmpeg" "*/bin/ffprobe"
+            sudo mv /tmp/ffmpeg /tmp/ffprobe /usr/local/bin/
+            sudo chmod +x /usr/local/bin/ffmpeg /usr/local/bin/ffprobe
+            rm -f /tmp/ffmpeg.tar.xz
+          fi
           if ! fc-list | grep -qi "DejaVu Sans"; then
             sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends fonts-dejavu-core
           fi
+          ffmpeg -version | head -n 1
+          ffprobe -version | head -n 1
           pip install --quiet --upgrade google-genai edge-tts gdown requests
 
       - name: Process Drive Video & Publish to Buffer
