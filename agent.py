@@ -31,6 +31,7 @@ BUFFER_WEBHOOK_URL = os.environ.get("BUFFER_WEBHOOK_URL", "").strip()
 TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
 TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
 
+CLIPS_PER_RUN = max(1, int(os.environ.get("CLIPS_PER_RUN", "4").strip() or "4"))
 USED_VIDEOS_FILE = "used_videos.txt"
 VOICE_NAME = "en-US-BrianNeural"
 DRIVE_DIR = "drive_footage"
@@ -62,7 +63,9 @@ def load_usage_history() -> dict[str, list[tuple[int, int]]]:
     return history
 
 
-def get_used_intervals(history: dict[str, list[tuple[int, int]]], tracking_key: str, fname: str) -> list[tuple[int, int]]:
+def get_used_intervals(
+    history: dict[str, list[tuple[int, int]]], tracking_key: str, fname: str
+) -> list[tuple[int, int]]:
     return history.get(tracking_key, []) + history.get(fname, [])
 
 
@@ -118,13 +121,10 @@ def get_video_duration(video_path: str) -> int:
 def is_video_exhausted(intervals: list[tuple[int, int]], duration_sec: int) -> bool:
     if not intervals:
         return False
-    # Legacy full-file lock
     if any(end >= 999999 for _, end in intervals):
         return True
-    # Short videos (<= 2 min) are used only once
     if duration_sec <= 120:
         return len(intervals) >= 1
-    # Multi-minute videos (> 2 min) allow up to 1 clip per ~45s of video length (max 15 clips)
     max_clips = min(15, max(2, duration_sec // 45))
     return len(intervals) >= max_clips
 
@@ -143,13 +143,16 @@ def download_from_google_drive(
     if "/folders/" in drive_url:
         folder_entries = []
         try:
-            folder_entries = gdown.download_folder(
-                url=drive_url,
-                output=DRIVE_DIR,
-                quiet=True,
-                use_cookies=False,
-                skip_download=True,
-            ) or []
+            folder_entries = (
+                gdown.download_folder(
+                    url=drive_url,
+                    output=DRIVE_DIR,
+                    quiet=True,
+                    use_cookies=False,
+                    skip_download=True,
+                )
+                or []
+            )
         except Exception as e:
             print(f"Note: Folder metadata scan warning ({e})")
 
@@ -168,15 +171,23 @@ def download_from_google_drive(
                 if any(end >= 999999 for _, end in intervals):
                     continue
 
-                # Sort order: 0-clip videos first, then videos with fewest extracted clips
                 candidates.append((len(intervals), file_id, rel_path, fname, tracking_key, intervals))
 
             candidates.sort(key=lambda x: x[0])
 
             for clip_count, file_id, rel_path, fname, tracking_key, intervals in candidates:
                 out_path = os.path.join(DRIVE_DIR, fname)
+
+                # Reuse file already downloaded earlier in the same batch run
+                if os.path.exists(out_path) and os.path.getsize(out_path) > 10_000:
+                    dur = get_video_duration(out_path)
+                    if not is_video_exhausted(intervals, dur):
+                        print(f"Reusing cached Drive video ({clip_count} prior clips): {rel_path}")
+                        return out_path, tracking_key, dur, intervals
+                    continue
+
                 file_url = f"https://drive.google.com/uc?id={file_id}"
-                print(f"Checking Drive video ({clip_count} prior clips): {rel_path}")
+                print(f"Downloading Drive video ({clip_count} prior clips): {rel_path}")
                 try:
                     gdown.download(url=file_url, output=out_path, quiet=False)
                     if os.path.exists(out_path) and os.path.getsize(out_path) > 10_000:
@@ -208,8 +219,9 @@ def download_from_google_drive(
     else:
         unique_name = f"drive_{drive_id}.mp4" if drive_id else f"drive_{int(time.time())}.mp4"
         out_path = os.path.join(DRIVE_DIR, unique_name)
-        direct_url = f"https://drive.google.com/uc?id={drive_id}" if drive_id else drive_url
-        gdown.download(url=direct_url, output=out_path, quiet=False)
+        if not (os.path.exists(out_path) and os.path.getsize(out_path) > 10_000):
+            direct_url = f"https://drive.google.com/uc?id={drive_id}" if drive_id else drive_url
+            gdown.download(url=direct_url, output=out_path, quiet=False)
 
     files = []
     for root, _, filenames in os.walk(DRIVE_DIR):
@@ -270,10 +282,6 @@ def find_non_overlapping_start(
     max_start: int,
     used_intervals: list[tuple[int, int]],
 ) -> int:
-    """
-    Ensures the chosen [start, start + clip_len] window does not overlap
-    any previously clipped interval (with a 10-second safety margin).
-    """
     def overlaps(s: int) -> bool:
         e = s + clip_len
         for u_start, u_end in used_intervals:
@@ -301,7 +309,6 @@ def analyze_video_with_gemini(
 
     client = genai.Client(api_key=GEMINI_API_KEY, http_options={"timeout": 90_000})
 
-    # Analyze up to 25 minutes (1500s) so multi-minute videos yield many distinct clips
     analyze_window = min(duration_sec, 1500)
     sample_audio = "drive_audio.mp3"
     subprocess.run(
@@ -332,6 +339,7 @@ def analyze_video_with_gemini(
         time.sleep(2)
         uploaded = client.files.get(name=uploaded.name)
 
+    # Keep minimum 24s (and target 28-30s) so silence trimming never drops clips below 20s campaign minimums
     min_sec = min(24, analyze_window)
     clip_len = min(30, max(min_sec, 28), analyze_window)
     max_start = max(0, analyze_window - clip_len)
@@ -366,7 +374,7 @@ You are an elite viral short-form editor for @capitaldecoded13 covering ALL fina
 Listen to this audio track (total duration {analyze_window}s):
 1. Automatically detect the exact finance sub-niche discussed in the audio.
 2. {exclusion_rule}
-3. Pick ONE fresh, highest-retention spoken segment between {min_sec} and {clip_len} seconds (start_sec between 0 and {max_start}) that starts immediately on a strong hook, bold claim, or emotional turning point.
+3. Pick ONE fresh, highest-retention spoken segment between {min_sec} and {clip_len} seconds (start_sec between 0 and {max_start}) that starts immediately on a strong hook, bold claim, or emotional turning point. Avoid static policy/terms screens.
 4. Determine if the selected segment has clear spoken narration/dialogue (`has_speech`: true or false).
 5. Apply these monetization rules:
 {monetization_instructions}
@@ -380,7 +388,7 @@ Return ONLY valid JSON with these exact keys:
   "top_hook": "<short, bold 4-6 word uppercase screen hook under 32 chars, e.g. WHY 90% OF TRADERS FAIL>",
   "overlay_tag": "<short disclosure badge under 28 chars, e.g. @capitaldecoded13 or #ad | Code XYZ>",
   "title": "<punchy YouTube Shorts title under 75 chars with #Shorts>",
-  "fallback_voiceover": "<punchy 55-65 word US English narration used ONLY if has_speech is false>",
+  "fallback_voiceover": "<punchy 65-75 word US English narration used ONLY if has_speech is false>",
   "caption": "<viral caption for Shorts/TikTok/Reels with a thought-provoking CTA question and 5-7 targeted niche hashtags>"
 }}
 """
@@ -431,7 +439,7 @@ def prepare_clip_audio(
             check=True,
         )
         extracted_dur = get_video_duration(raw_clip_wav)
-        if extracted_dur >= 12:
+        if extracted_dur >= 21:
             os.replace(raw_clip_wav, out_audio_wav)
             return float(extracted_dur)
 
@@ -453,7 +461,7 @@ def prepare_clip_audio(
         ],
         check=True,
     )
-    return float(min(duration_sec, get_video_duration(out_audio_wav)))
+    return float(max(21, min(duration_sec, get_video_duration(out_audio_wav))))
 
 
 def format_ass_time(seconds: float) -> str:
@@ -810,73 +818,76 @@ def publish_to_buffer(public_video_url: str, title: str, caption: str, niche: st
 
 
 def main() -> None:
-    history = load_usage_history()
-    source_path, tracking_key, total_duration, used_intervals = download_from_google_drive(VIDEO_URL, history)
-    print(
-        f"Selected from Google Drive: {tracking_key} ({total_duration}s) | "
-        f"Prior clips extracted: {len(used_intervals)}"
-    )
+    queued_summaries = []
 
-    plan = analyze_video_with_gemini(source_path, total_duration, CAMPAIGN_NOTES, used_intervals)
-    niche = plan.get("detected_niche", "Finance & Wealth")
-    title = plan.get("title", "Finance & Trading Breakdown #Shorts")
-    has_speech = bool(plan.get("has_speech", True))
-    start_sec = plan["start_sec"]
-    clip_dur = plan["duration_sec"]
-    print(
-        f"Detected Niche: {niche} | Fresh Segment: {start_sec}s-{start_sec + clip_dur}s ({clip_dur}s) | "
-        f"Native Speech: {has_speech}"
-    )
+    for clip_num in range(1, CLIPS_PER_RUN + 1):
+        print(f"\n--- Generating Daily Batch Clip {clip_num}/{CLIPS_PER_RUN} ---")
+        history = load_usage_history()
+        source_path, tracking_key, total_duration, used_intervals = download_from_google_drive(
+            VIDEO_URL, history
+        )
+        print(
+            f"Selected from Google Drive: {tracking_key} ({total_duration}s) | "
+            f"Prior clips extracted: {len(used_intervals)}"
+        )
 
-    clip_audio_wav = "final_audio.wav"
-    ass_subtitles = "captions.ass"
-    final_file = "final_short.mp4"
+        plan = analyze_video_with_gemini(source_path, total_duration, CAMPAIGN_NOTES, used_intervals)
+        niche = plan.get("detected_niche", "Finance & Wealth")
+        title = plan.get("title", "Finance & Trading Breakdown #Shorts")
+        has_speech = bool(plan.get("has_speech", True))
+        start_sec = plan["start_sec"]
+        clip_dur = plan["duration_sec"]
+        print(
+            f"Detected Niche: {niche} | Fresh Segment: {start_sec}s-{start_sec + clip_dur}s ({clip_dur}s) | "
+            f"Native Speech: {has_speech}"
+        )
 
-    actual_dur = prepare_clip_audio(
-        source_path,
-        start_sec,
-        clip_dur,
-        has_speech,
-        plan.get("fallback_voiceover", "Here is the trading rule 90 percent of traders miss."),
-        clip_audio_wav,
-    )
-    generate_word_by_word_ass(clip_audio_wav, actual_dur, ass_subtitles)
+        clip_audio_wav = "final_audio.wav"
+        ass_subtitles = "captions.ass"
+        final_file = "final_short.mp4"
 
-    final_dur_int = int(max(12, round(actual_dur)))
-    render_vertical_clip(
-        source_path,
-        start_sec,
-        final_dur_int,
-        plan.get("top_hook", "FINANCE & TRADING SECRETS"),
-        plan.get("overlay_tag", "@capitaldecoded13"),
-        clip_audio_wav,
-        ass_subtitles,
-        final_file,
-    )
+        actual_dur = prepare_clip_audio(
+            source_path,
+            start_sec,
+            clip_dur,
+            has_speech,
+            plan.get("fallback_voiceover", "Here is the trading rule 90 percent of traders miss."),
+            clip_audio_wav,
+        )
+        generate_word_by_word_ass(clip_audio_wav, actual_dur, ass_subtitles)
 
-    public_clip_url = host_temp_public_video(final_file)
-    buffer_status = publish_to_buffer(public_clip_url, title, plan["caption"], niche)
+        final_dur_int = int(max(21, round(actual_dur)))
+        render_vertical_clip(
+            source_path,
+            start_sec,
+            final_dur_int,
+            plan.get("top_hook", "FINANCE & TRADING SECRETS"),
+            plan.get("overlay_tag", "@capitaldecoded13"),
+            clip_audio_wav,
+            ass_subtitles,
+            final_file,
+        )
 
-    save_used_segment(tracking_key, start_sec, start_sec + final_dur_int, total_duration)
+        public_clip_url = host_temp_public_video(final_file)
+        buffer_status = publish_to_buffer(public_clip_url, title, plan["caption"], niche)
 
+        save_used_segment(tracking_key, start_sec, start_sec + final_dur_int, total_duration)
+        queued_summaries.append(
+            f"{clip_num}. {title} ({tracking_key} @ {start_sec}s–{start_sec + final_dur_int}s)"
+        )
+        print(f"Batch Clip {clip_num}/{CLIPS_PER_RUN} Queued: {buffer_status}")
+
+        if clip_num < CLIPS_PER_RUN:
+            time.sleep(5)
+
+    summary_block = "\n".join(queued_summaries)
     send_telegram_alert(
-        f"🎬 High-Retention Clip Queued in Buffer!\n\n"
-        f"📂 Source: {tracking_key} ({start_sec}s–{start_sec + final_dur_int}s)\n"
-        f"📊 Niche: {niche}\n"
-        f"🎙️ Audio: {'Original Speaker' if has_speech else 'AI Narration'}\n"
-        f"📝 Title: {title}\n"
-        f"⏳ Live post link will arrive here automatically once Buffer publishes."
+        f"🌅 Morning Batch Complete: {len(queued_summaries)} Clips Queued in Buffer!\n\n"
+        f"{summary_block}\n\n"
+        f"⏰ Scheduled for your 3:15 PM, 6:15 PM, 9:15 PM & 11:15 PM slots.\n"
+        f"📲 Live post links will arrive here automatically as each slot publishes."
     )
-
-    print(
-        f"\n=== RUN COMPLETE ===\n"
-        f"Detected Niche: {niche}\n"
-        f"Drive Item: {tracking_key} ({start_sec}s-{start_sec + final_dur_int}s)\n"
-        f"Title: {title}\n"
-        f"Temp Video URL: {public_clip_url}\n"
-        f"Buffer Status: {buffer_status}\n"
-        f"Caption: {plan['caption']}\n"
-    )
+    print(f"\n=== MORNING BATCH COMPLETE ({len(queued_summaries)} CLIPS) ===")
 
 
 if __name__ == "__main__":
