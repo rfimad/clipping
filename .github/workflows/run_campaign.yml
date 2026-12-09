@@ -34,11 +34,13 @@ jobs:
         with:
           python-version: "3.11"
 
-      - name: Install FFmpeg & Python Packages
+      - name: Verify FFmpeg & Install Python Packages
         run: |
-          sudo apt-get update -y
-          sudo apt-get install -y ffmpeg fonts-dejavu-core
-          pip install --upgrade google-genai edge-tts gdown requests
+          ffmpeg -version | head -n 1
+          if ! fc-list | grep -qi "DejaVu Sans"; then
+            sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends fonts-dejavu-core
+          fi
+          pip install --quiet --upgrade google-genai edge-tts gdown requests
 
       - name: Process Drive Video & Publish to Buffer
         env:
