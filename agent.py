@@ -245,7 +245,7 @@ def download_from_google_drive(
     return files[0], os.path.basename(files[0]), first_dur, []
 
 
-def call_gemini_with_retry(client: genai.Client, contents: list, prompt: str) -> dict:
+def call_gemini_with_retry(client: genai.Client, contents: list, prompt: str):
     candidate_models = [
         "gemini-3.5-flash-lite",
         "gemini-3.8-flash",
@@ -339,7 +339,6 @@ def analyze_video_with_gemini(
         time.sleep(2)
         uploaded = client.files.get(name=uploaded.name)
 
-    # Keep minimum 24s (and target 28-30s) so silence trimming never drops clips below 20s campaign minimums
     min_sec = min(24, analyze_window)
     clip_len = min(30, max(min_sec, 28), analyze_window)
     max_start = max(0, analyze_window - clip_len)
@@ -392,7 +391,14 @@ Return ONLY valid JSON with these exact keys:
   "caption": "<viral caption for Shorts/TikTok/Reels with a thought-provoking CTA question and 5-7 targeted niche hashtags>"
 }}
 """
-    data = call_gemini_with_retry(client, [uploaded], prompt)
+    raw_data = call_gemini_with_retry(client, [uploaded], prompt)
+    if isinstance(raw_data, list):
+        data = raw_data[0] if (raw_data and isinstance(raw_data[0], dict)) else {}
+    elif isinstance(raw_data, dict):
+        data = raw_data
+    else:
+        data = {}
+
     chosen_dur = max(min_sec, min(analyze_window, int(data.get("duration_sec", clip_len))))
     raw_start = max(0, min(max_start, int(data.get("start_sec", 0))))
     safe_start = find_non_overlapping_start(raw_start, chosen_dur, max_start, used_intervals)
@@ -506,7 +512,12 @@ Return ONLY valid JSON:
 }}
 """
     res = call_gemini_with_retry(client, [uploaded], caption_prompt)
-    cues = res.get("cues") or []
+    if isinstance(res, list):
+        cues = res
+    elif isinstance(res, dict):
+        cues = res.get("cues") or []
+    else:
+        cues = []
 
     ass_header = """[Script Info]
 ScriptType: v4.00+
@@ -525,6 +536,8 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
     last_end = 0.0
 
     for idx, cue in enumerate(cues):
+        if not isinstance(cue, dict):
+            continue
         raw_txt = str(cue.get("text", "")).strip().upper()
         clean_txt = re.sub(r"[{}\\]", "", raw_txt)
         if not clean_txt:
