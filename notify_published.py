@@ -1,17 +1,21 @@
 import os
 import re
+import time
+from datetime import datetime, timezone
 import requests
 
 BUFFER_API_KEY = os.environ.get("BUFFER_API_KEY", "").strip()
 BUFFER_CHANNEL_IDS = os.environ.get("BUFFER_CHANNEL_IDS", "").strip()
 TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
 TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
-TIKTOK_HANDLE = os.environ.get("TIKTOK_HANDLE", "capitaldecoded13").strip().lstrip("@")
-
+WATCH_SECONDS = int(os.environ.get("WATCH_SECONDS", "2400"))  # Watch up to 40 min
 NOTIFIED_FILE = "notified_posts.txt"
 
+# Buffer daily slots in UTC (hours, minutes)
+PUBLISH_SLOTS_UTC = [(15, 15), (18, 15), (21, 15), (23, 15)]
 
-def load_notified() -> set:
+
+def load_notified() -> set[str]:
     if not os.path.exists(NOTIFIED_FILE):
         return set()
     with open(NOTIFIED_FILE, "r", encoding="utf-8") as f:
@@ -23,163 +27,141 @@ def save_notified(post_id: str) -> None:
         f.write(f"{post_id}\n")
 
 
-def send_telegram(message: str) -> None:
-    url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
-    resp = requests.post(
-        url,
+def send_telegram(text: str) -> None:
+    if not (TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID):
+        return
+    requests.post(
+        f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage",
         json={
             "chat_id": TELEGRAM_CHAT_ID,
-            "text": message,
+            "text": text,
             "disable_web_page_preview": False,
         },
-        timeout=20,
+        timeout=15,
     )
-    resp.raise_for_status()
 
 
-def resolve_latest_tiktok_video_url(handle: str) -> str:
-    """
-    Fetches the public TikTok profile page from GitHub's US runner and extracts
-    the newest direct /video/<id> URL so you never have to open TikTok manually.
-    """
-    profile_url = f"https://www.tiktok.com/@{handle}"
-    headers = {
-        "User-Agent": (
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-            "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-        ),
-        "Accept-Language": "en-US,en;q=0.9",
-    }
+def resolve_direct_tiktok_url(external_link: str) -> str:
+    if "/video/" in external_link:
+        return external_link
+    match = re.search(r"tiktok\.com/@([A-Za-z0-9_.]+)", external_link)
+    if not match:
+        return external_link
+    handle = match.group(1)
     try:
-        resp = requests.get(profile_url, headers=headers, timeout=20)
-        if resp.ok:
-            # Extract all 19-digit TikTok video IDs associated with this handle
-            pattern = rf"/@{re.escape(handle)}/video/(\d{{15,22}})"
-            matches = re.findall(pattern, resp.text)
-            if not matches:
-                # Fallback JSON item ID extraction from embedded SSR state
-                matches = re.findall(r'"id":"(\d{18,22})"', resp.text)
-            if matches:
-                # TikTok snowflake IDs increase chronologically; max() gives the newest post
-                latest_id = max(matches, key=lambda x: int(x))
-                return f"https://www.tiktok.com/@{handle}/video/{latest_id}"
-    except Exception as e:
-        print(f"TikTok direct URL lookup warning: {e}")
-
-    return profile_url
+        resp = requests.get(
+            f"https://www.tiktok.com/@{handle}",
+            headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"},
+            timeout=15,
+        )
+        vid_ids = re.findall(rf"/@{re.escape(handle)}/video/(\d+)", resp.text)
+        if not vid_ids:
+            vid_ids = re.findall(r'"id":"(\d{18,20})"', resp.text)
+        if vid_ids:
+            newest_id = max(vid_ids, key=int)
+            return f"https://www.tiktok.com/@{handle}/video/{newest_id}"
+    except Exception:
+        pass
+    return external_link
 
 
-def buffer_graphql(headers: dict, query: str, variables: dict | None = None) -> dict:
-    payload = {"query": query}
-    if variables:
-        payload["variables"] = variables
-
-    resp = requests.post(
-        "https://api.buffer.com",
-        headers=headers,
-        json=payload,
-        timeout=20,
-    )
-    if not resp.ok:
-        raise RuntimeError(f"Buffer HTTP {resp.status_code}: {resp.text[:400]}")
-
-    body = resp.json()
-    if body.get("errors"):
-        raise RuntimeError(f"Buffer GraphQL errors: {body['errors']}")
-
-    return body.get("data") or {}
-
-
-def main() -> None:
-    if not (BUFFER_API_KEY and BUFFER_CHANNEL_IDS and TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID):
-        raise ValueError("Missing BUFFER_API_KEY, BUFFER_CHANNEL_IDS, TELEGRAM_BOT_TOKEN, or TELEGRAM_CHAT_ID.")
+def check_buffer_once(notified: set[str]) -> bool:
+    if not (BUFFER_API_KEY and BUFFER_CHANNEL_IDS):
+        raise ValueError("Missing BUFFER_API_KEY or BUFFER_CHANNEL_IDS.")
 
     channel_ids = [c.strip() for c in BUFFER_CHANNEL_IDS.split(",") if c.strip()]
-    first_run = not os.path.exists(NOTIFIED_FILE)
-    notified = load_notified()
-
     headers = {
         "Authorization": f"Bearer {BUFFER_API_KEY}",
         "Content-Type": "application/json",
     }
-
-    org_query = """
-    query GetOrgIds {
-      account {
-        organizations {
-          id
+    query = """
+    query GetSentPosts($channelId: ChannelId!) {
+      posts(input: { channelIds: [$channelId], status: sent, first: 5 }) {
+        edges {
+          node {
+            id
+            status
+            externalLink
+            text
+            channel {
+              service
+            }
+          }
         }
       }
     }
     """
-    org_data = buffer_graphql(headers, org_query)
-    orgs = ((org_data.get("account") or {}).get("organizations")) or []
-
-    for org in orgs:
-        org_id = org.get("id")
-        if not org_id:
-            continue
-
-        posts_query = """
-        query GetSentPosts($orgId: OrganizationId!, $channelIds: [ChannelId!]) {
-          posts(
-            first: 15
-            input: {
-              organizationId: $orgId
-              filter: { status: [sent], channelIds: $channelIds }
-            }
-          ) {
-            edges {
-              node {
-                id
-                channelId
-                text
-                dueAt
-                externalLink
-              }
-            }
-          }
-        }
-        """
-        posts_data = buffer_graphql(
-            headers,
-            posts_query,
-            {"orgId": org_id, "channelIds": channel_ids},
+    found_new = False
+    for ch_id in channel_ids:
+        resp = requests.post(
+            "https://api.buffer.com",
+            headers=headers,
+            json={"query": query, "variables": {"channelId": ch_id}},
+            timeout=20,
         )
-        edges = ((posts_data.get("posts") or {}).get("edges")) or []
-
-        for edge in reversed(edges):
-            node = (edge or {}).get("node") or {}
-            post_id = node.get("id")
-            if not post_id or post_id in notified:
+        edges = (((resp.json().get("data") or {}).get("posts") or {}).get("edges")) or []
+        for edge in edges:
+            node = edge.get("node") or {}
+            post_id = str(node.get("id", "")).strip()
+            link = str(node.get("externalLink", "")).strip()
+            service = str(((node.get("channel") or {}).get("service")) or "post").lower()
+            if not post_id or post_id in notified or not link:
                 continue
 
+            if service == "tiktok":
+                direct_link = resolve_direct_tiktok_url(link)
+                if "/video/" not in direct_link:
+                    # Wait 15s and retry once so TikTok finishes indexing the direct URL
+                    time.sleep(15)
+                    direct_link = resolve_direct_tiktok_url(link)
+                link = direct_link
+
+            caption_preview = (node.get("text") or "").split("\n")[0][:70]
+            send_telegram(
+                f"🚀 Live on {service.upper()}!\n\n"
+                f"🔗 Direct Link:\n{link}\n\n"
+                f"📝 {caption_preview}\n"
+                f"⚡ Submit to Whop Content Rewards now (within 30-min window)."
+            )
             save_notified(post_id)
             notified.add(post_id)
+            found_new = True
+            print(f"Notified {service} post {post_id}: {link}")
+    return found_new
 
-            if first_run:
-                continue
 
-            ext_link = (node.get("externalLink") or "").strip()
-            if ext_link and "/video/" in ext_link:
-                live_url = ext_link
-            elif "youtu" in ext_link:
-                live_url = ext_link
-            else:
-                live_url = resolve_latest_tiktok_video_url(TIKTOK_HANDLE)
+def seconds_until_next_slot() -> int:
+    now = datetime.now(timezone.utc)
+    now_mins = now.hour * 60 + now.minute
+    for h, m in PUBLISH_SLOTS_UTC:
+        slot_mins = h * 60 + m
+        diff = slot_mins - now_mins
+        if 0 < diff <= 35:
+            return max(0, diff * 60 - now.second)
+    return 0
 
-            caption_preview = (node.get("text") or "").strip()[:140]
-            msg = (
-                f"✅ New Video Published!\n\n"
-                f"🔗 Direct Post Link:\n{live_url}\n\n"
-                f"📝 Caption: {caption_preview}...\n\n"
-                f"Copy the link above and submit on contentrewards.com."
-            )
-            send_telegram(msg)
-            print(f"Sent Telegram alert for post {post_id}: {live_url}")
 
-    if first_run:
-        print("Initialized notified_posts.txt with existing sent posts.")
+def main() -> None:
+    notified = load_notified()
+    # Immediate check first (handles manual runs or already-published slots)
+    if check_buffer_once(notified):
+        return
+
+    wait_sec = seconds_until_next_slot()
+    if wait_sec > 0:
+        print(f"Runner ready early. Waiting {wait_sec}s for exact Buffer publish slot...")
+        time.sleep(wait_sec + 10)
+
+    deadline = time.time() + min(WATCH_SECONDS, 2400)
+    while time.time() < deadline:
+        if check_buffer_once(notified):
+            # Poll 45s more so both TikTok and YouTube links send in the same run
+            time.sleep(45)
+            check_buffer_once(notified)
+            return
+        time.sleep(20)
+
+    print("Watch window ended with no new published posts.")
 
 
 if __name__ == "__main__":
