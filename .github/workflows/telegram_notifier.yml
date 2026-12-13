@@ -2,7 +2,7 @@ name: Notify Telegram on Publish
 
 on:
   schedule:
-    - cron: "*/10 * * * *"
+    - cron: "45 14,17,20,22 * * *"
   workflow_dispatch:
 
 permissions:
@@ -11,7 +11,7 @@ permissions:
 jobs:
   check-published-posts:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 45
     steps:
       - name: Checkout Repository
         uses: actions/checkout@v4
@@ -22,7 +22,7 @@ jobs:
           python-version: "3.11"
 
       - name: Install Requests
-        run: pip install requests
+        run: pip install --quiet requests
 
       - name: Check Buffer Sent Posts & Alert Telegram
         env:
